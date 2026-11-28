@@ -13,6 +13,8 @@ class TrackingPolicy:
 
     enforce_elevation_ceiling: bool = False
     max_target_height_m: float = 0.0
+    pan_enter_deadband_mrad: float = 4.0
+    pan_exit_deadband_mrad: float = 4.0
     tilt_enter_deadband_mrad: float = 4.0
     tilt_exit_deadband_mrad: float = 4.0
     pan_coast_hold_sec: float = 0.35
@@ -24,6 +26,8 @@ def default_tracking_policy(cfg, npu_lat_sec: float = 0.0) -> TrackingPolicy:
     return TrackingPolicy(
         enforce_elevation_ceiling=False,
         max_target_height_m=0.0,
+        pan_enter_deadband_mrad=vel_db,
+        pan_exit_deadband_mrad=vel_db,
         tilt_enter_deadband_mrad=vel_db,
         tilt_exit_deadband_mrad=vel_db,
         pan_coast_hold_sec=max(0.35, float(npu_lat_sec) + 0.08),
@@ -31,8 +35,13 @@ def default_tracking_policy(cfg, npu_lat_sec: float = 0.0) -> TrackingPolicy:
 
 
 def wildlife_tracking_policy(cfg, mode: str, npu_lat_sec: float = 0.0) -> TrackingPolicy:
-    """Physics-grounded wildlife policy: elevation ceiling + grazing tilt deadband hysteresis."""
+    """Physics-grounded wildlife policy: elevation ceiling + grazing pan/tilt deadband hysteresis."""
     vel_db = float(cfg.control.velocity_deadband_mrad)
+    pan_enter = (
+        max(vel_db, float(cfg.control.pan_velocity_deadband_mrad))
+        if mode != "CALIBRATE"
+        else vel_db
+    )
     tilt_enter = (
         max(vel_db, float(cfg.control.tilt_velocity_deadband_mrad))
         if mode != "CALIBRATE"
@@ -41,6 +50,8 @@ def wildlife_tracking_policy(cfg, mode: str, npu_lat_sec: float = 0.0) -> Tracki
     return TrackingPolicy(
         enforce_elevation_ceiling=True,
         max_target_height_m=float(cfg.wildlife.max_animal_height_m),
+        pan_enter_deadband_mrad=pan_enter,
+        pan_exit_deadband_mrad=vel_db,
         tilt_enter_deadband_mrad=tilt_enter,
         tilt_exit_deadband_mrad=vel_db,
         pan_coast_hold_sec=max(0.35, float(npu_lat_sec) + 0.08),

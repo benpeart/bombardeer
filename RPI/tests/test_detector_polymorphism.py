@@ -58,17 +58,21 @@ def test_detector_policies_and_capabilities():
     # Tracking policies
     p_aruco = aruco.get_tracking_policy(cfg, "ON", 0.0)
     assert p_aruco.enforce_elevation_ceiling is False
+    assert p_aruco.pan_enter_deadband_mrad == cfg.control.velocity_deadband_mrad
     assert p_aruco.tilt_enter_deadband_mrad == cfg.control.velocity_deadband_mrad
 
     p_wl_on = hailo.get_tracking_policy(cfg, "ON", 0.345)
     assert p_wl_on.enforce_elevation_ceiling is True
     assert p_wl_on.max_target_height_m == cfg.wildlife.max_animal_height_m
+    assert p_wl_on.pan_enter_deadband_mrad == cfg.control.pan_velocity_deadband_mrad
+    assert p_wl_on.pan_exit_deadband_mrad == cfg.control.velocity_deadband_mrad
     assert p_wl_on.tilt_enter_deadband_mrad == cfg.control.tilt_velocity_deadband_mrad
     assert p_wl_on.tilt_exit_deadband_mrad == cfg.control.velocity_deadband_mrad
     assert p_wl_on.pan_coast_hold_sec >= 0.42
 
-    # CALIBRATE mode keeps crisp tilt deadband even on wildlife detector
+    # CALIBRATE mode keeps crisp pan/tilt deadbands even on wildlife detector
     p_wl_cal = hailo.get_tracking_policy(cfg, "CALIBRATE", 0.11)
+    assert p_wl_cal.pan_enter_deadband_mrad == cfg.control.velocity_deadband_mrad
     assert p_wl_cal.tilt_enter_deadband_mrad == cfg.control.velocity_deadband_mrad
 
     # Kinematics & association gates

@@ -43,6 +43,7 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
     last_setpoint_mono = 0.0
     last_debug_log_mono = 0.0
     is_actively_tracking_velocity = False
+    pan_axis_moving = False
     tilt_axis_moving = False
     last_v_pan = 0
     last_v_tilt = 0
@@ -74,6 +75,7 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
             if is_actively_tracking_velocity:
                 bus.request_velocity(0, 0)
                 is_actively_tracking_velocity = False
+            pan_axis_moving = False
             tilt_axis_moving = False
             last_v_pan = 0
             last_v_tilt = 0
@@ -90,6 +92,7 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
             if last_mode_seen != "OFF":
                 bus.request_halt()
                 is_actively_tracking_velocity = False
+                pan_axis_moving = False
                 tilt_axis_moving = False
                 last_v_pan = 0
                 last_v_tilt = 0
@@ -206,7 +209,10 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
                     shot_pulse_duration = None
 
                     if mode == "ARMED" and cfg.web.armed_allowed:
-                        can_fire = (now - last_fire_gate_ok_mono <= 0.120)
+                        if state.daylight_gate.is_live_fire_allowed():
+                            can_fire = (now - last_fire_gate_ok_mono <= 0.120)
+                        else:
+                            can_fire = False
                     elif mode == "CALIBRATE":
                         if production_fire_gate and is_primed and state.consume_calibration_prime():
                             can_fire = True
@@ -232,6 +238,7 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
                         if radial_error_mrad > ctrl.ballistic_abort_mrad:
                             use_ballistic = True
                             is_actively_tracking_velocity = False
+                            pan_axis_moving = False
                             tilt_axis_moving = False
                         else:
                             use_ballistic = False
@@ -259,16 +266,24 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
                             # Scale loop gain down smoothly as NPU latency exceeds 160 ms to preserve phase margin
                             latency_scale = max(0.65, min(1.0, 1.0 - 1.5 * max(0.0, npu_lat_sec - 0.160)))
 
+                            # Policy-driven pan deadband hysteresis (eliminates close-range grazing bursts)
+                            active_pan_db = (
+                                policy.pan_exit_deadband_mrad
+                                if pan_axis_moving
+                                else policy.pan_enter_deadband_mrad
+                            )
+
                             raw_v_pan = _compute_axis_velocity(
                                 realtime_err_pan,
                                 tgt_v_pan,
-                                ctrl.velocity_deadband_mrad,
+                                active_pan_db,
                                 kp_small=1.30,
                                 kp_large=2.00,
                                 kv_small=0.65,
                                 kv_large=0.85,
                                 latency_scale=latency_scale,
                             )
+                            pan_axis_moving = (raw_v_pan != 0)
 
                             # Policy-driven tilt deadband hysteresis (eliminates grazing head-bob chatter)
                             active_tilt_db = (
@@ -327,6 +342,7 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
                     if is_actively_tracking_velocity:
                         bus.request_velocity(0, 0)
                         is_actively_tracking_velocity = False
+                    pan_axis_moving = False
                     tilt_axis_moving = False
                     last_v_pan = 0
                     last_v_tilt = 0

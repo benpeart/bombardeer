@@ -41,6 +41,7 @@ control:
   ballistic_acquire_mrad: 120.0
   ballistic_abort_mrad: 260.0
   velocity_deadband_mrad: 4.0
+  pan_velocity_deadband_mrad: 8.0
   tilt_velocity_deadband_mrad: 10.0
   fire_deadband_mrad: 40.0
   calibrate_deadband_mrad: 15.0
@@ -98,6 +99,13 @@ storage:
   max_recordings_storage_gb: 10.0
   max_debug_snapshots: 200
   audit_veto_cooldown_sec: 2.0
+
+daylight:
+  night_only_arm: true            # ARMED enters daylight standby when sun > max_sun_elevation_deg
+  max_sun_elevation_deg: 6.0      # ~30 min after sunrise to ~30 min before sunset (captures dusk/dawn deer)
+  auto_locate: true               # Automatically infer lat/lon via IP geolocation (cached in site_location.json)
+  # latitude: 37.987              # Optional manual override (disables auto_locate when both are set)
+  # longitude: -79.498
 
 web:
   default_user: "admin"

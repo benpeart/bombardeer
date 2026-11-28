@@ -618,3 +618,63 @@ def test_anisotropic_and_range_association_blocks_multi_deer_swap_and_allows_rad
         max_range_delta_m=3.8,
     )
     assert chosen_charge is charging_deer
+
+
+def test_motion_servo_close_range_grazing_eliminates_pan_chatter():
+    """
+    Close-range grazing deer (~6.5m) with +-6 mrad pan jitter stays silent in WILDLIFE ON
+    due to 8.0 mrad pan enter deadband, then engages smoothly once walking past 8 mrad
+    and stays engaged down to the 4.0 mrad exit deadband.
+    """
+    cfg = load_config(env={})
+    cfg.control.motion_loop_interval_sec = 0.005
+    cfg.control.setpoint_min_interval_sec = 0.005
+    _, drop_mrad, _, _ = compute_drag_ballistics(6.5, -180.0, 0.0, 0.0, cfg.ballistics)
+    base_tilt_target = -180.0 - drop_mrad - cfg.optics.tilt_calibration_trim_mrad
+
+    state = SystemState(cfg)
+    vel_events = []
+    orig_req_vel = state.command_bus.request_velocity
+    state.command_bus.request_velocity = lambda p, t_v: (vel_events.append((p, t_v)), orig_req_vel(p, t_v))
+
+    now = time.monotonic()
+    state.update_health(serial_connected=True, npu_latency_ms=110.0)
+    state.update_turret_telemetry(100, -180, False, now)
+    state.set_turret_mode("ON")
+    state.target_filter.update_measurement(106.0, base_tilt_target, now - 0.05)
+    state.set_primary_target({
+        "center": (640, 440),
+        "box": [580, 390, 700, 490],
+        "score": 0.90,
+        "area": 12000,
+        "range_m": 6.5,
+        "capture_mono": now - 0.05,
+        "last_seen_mono": now - 0.01,
+    })
+
+    t = threading.Thread(target=motion_servoing_worker, args=(cfg, state), daemon=True)
+    t.start()
+    time.sleep(0.05)
+    now2 = time.monotonic()
+    state.target_filter.update_measurement(94.0, base_tilt_target, now2 - 0.02)
+    time.sleep(0.05)
+    grazing_count = len(vel_events)
+    assert grazing_count > 0
+    assert all(vp_cmd == 0 for vp_cmd, _ in vel_events)
+
+    # Deer walks past 8 mrad enter deadband (+14 mrad) -> reset filter to isolate servo hysteresis from KF lag
+    state.target_filter.reset()
+    now3 = time.monotonic()
+    state.target_filter.update_measurement(114.0, base_tilt_target, now3 - 0.01)
+    time.sleep(0.06)
+    assert any(vp_cmd > 0 for vp_cmd, _ in vel_events[grazing_count:])
+
+    # While moving, error shrinks to +6 mrad (between 4 exit and 8 enter) -> stays engaged smoothly
+    after_engage = len(vel_events)
+    state.target_filter.reset()
+    now4 = time.monotonic()
+    state.target_filter.update_measurement(106.0, base_tilt_target, now4 - 0.01)
+    time.sleep(0.06)
+    state.shutdown_event.set()
+    t.join(timeout=1.0)
+    assert any(vp_cmd > 0 for vp_cmd, _ in vel_events[after_engage:])

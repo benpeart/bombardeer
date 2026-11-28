@@ -243,8 +243,9 @@ def _hud_encoder_worker(cfg: BombardeerConfig, state: SystemState, hud_queue: qu
         active_db = ctrl.calibrate_deadband_mrad if cur_mode == "CALIBRATE" else ctrl.fire_deadband_mrad
         db_radius = int((active_db / optics.mrad_per_pixel) * sx)
 
+        armed_night_standby = (cur_mode == "ARMED") and (not state.daylight_gate.is_live_fire_allowed())
         ring_color = {
-            "ARMED": (0, 0, 255),
+            "ARMED": (0, 165, 255) if armed_night_standby else (0, 0, 255),
             "CALIBRATE": (0, 165, 255) if is_primed else (100, 100, 100),
             "ON": (255, 200, 0),
         }.get(cur_mode, (0, 200, 50))
@@ -310,7 +311,11 @@ def _hud_encoder_worker(cfg: BombardeerConfig, state: SystemState, hud_queue: qu
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (150, 150, 150), 1, cv2.LINE_AA)
 
         wm = {
-            "ARMED": ("ARMED / LIVE", (0, 0, 180), 150),
+            "ARMED": (
+                ("ARMED (NIGHT SCHEDULE)", (0, 120, 210), 235)
+                if armed_night_standby
+                else ("ARMED / LIVE", (0, 0, 180), 150)
+            ),
             "CALIBRATE": ("TEST / PRIMED" if is_primed else "TEST / LOCKED", (0, 100, 200) if is_primed else (60, 60, 60), 165),
             "ON": ("TRACKING / SAFE", (180, 110, 0), 165),
         }.get(cur_mode, ("OFF / SAFE", (0, 140, 40), 130))
@@ -388,6 +393,7 @@ class VisionRuntime:
     def start(self):
         ensure_storage_dirs(self.cfg.recordings_dir, self.cfg.debug_snapshot_dir)
         ensure_storage_headroom(self.cfg, self.state)
+        self.state.daylight_gate.start_background_lookup()
 
         # Spawn HailoNPUProc BEFORE starting any threads (eliminates multithreaded IPC hazards)
         self.wildlife_detector = HailoWildlifeDetector(self.cfg, self.state)
@@ -409,6 +415,7 @@ class VisionRuntime:
 
     def stop(self):
         self.state.shutdown_event.set()
+        self.state.daylight_gate.stop()
         for t in self._threads:
             t.join(timeout=2.0)
         if self.wildlife_detector is not None:

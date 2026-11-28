@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field, fields
 import logging
 import os
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 try:
     import yaml
@@ -88,6 +88,7 @@ class ControlConfig:
     ballistic_acquire_mrad: float = 120.0
     ballistic_abort_mrad: float = 260.0
     velocity_deadband_mrad: float = 4.0
+    pan_velocity_deadband_mrad: float = 8.0
     tilt_velocity_deadband_mrad: float = 10.0
     fire_deadband_mrad: float = 40.0
     calibrate_deadband_mrad: float = 15.0
@@ -164,6 +165,15 @@ class StorageConfig:
 
 
 @dataclass
+class DaylightConfig:
+    night_only_arm: bool = True
+    max_sun_elevation_deg: float = 6.0
+    auto_locate: bool = True
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+
+
+@dataclass
 class WebConfig:
     default_user: str = "admin"
     default_pass: str = "bombardeer"
@@ -185,6 +195,7 @@ class BombardeerConfig:
     wildlife: WildlifeConfig = field(default_factory=WildlifeConfig)
     serial: SerialConfig = field(default_factory=SerialConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
+    daylight: DaylightConfig = field(default_factory=DaylightConfig)
     web: WebConfig = field(default_factory=WebConfig)
 
 
@@ -217,7 +228,7 @@ def load_config(yaml_path: str = None, base_dir: str = None, env: dict = None) -
             try:
                 with open(yaml_path, "r", encoding="utf-8") as fh:
                     raw = yaml.safe_load(fh) or {}
-                for sec_name in ("camera", "optics", "ballistics", "control", "wildlife", "serial", "storage", "web"):
+                for sec_name in ("camera", "optics", "ballistics", "control", "wildlife", "serial", "storage", "daylight", "web"):
                     if sec_name in raw:
                         _apply_section(getattr(cfg, sec_name), raw[sec_name])
                 log.info(f"[CONFIG] Loaded configuration from {yaml_path}")

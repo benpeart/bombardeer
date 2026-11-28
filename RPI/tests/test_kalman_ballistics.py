@@ -310,3 +310,41 @@ def test_drag_ballistics_and_ground_plane_vetoes():
     assert ok_deer and 18.0 <= fused_rng <= 22.0
     assert ok_buck and rej_buck is None
     assert not ok_tall and "HEIGHT" in rej_tall
+
+
+def test_kalman_close_range_body_jitter_damps_pan_bursts_while_tracking_walk():
+    """
+    At close range (6.5m), physical 8-10cm grazing head shifts produce 12-15 mrad
+    box-center jitter. Range-scaled sigma_pan + 300 mrad/s^2 accel_pan cap must
+    damp spurious pan velocity spikes without adding meaningful lag to a 2 m/s walk.
+    """
+    cfg = load_config(env={})
+    kin_close = compute_target_kinematics(6.5, cfg.optics)
+    kin_far = compute_target_kinematics(30.0, cfg.optics)
+
+    assert kin_close.accel_pan_mrad_s2 <= 300.0
+    assert kin_close.meas_var_pan > kin_far.meas_var_pan * 3.0
+
+    # 1. Stationary deer at 6.5m with alternating +-13 mrad (~8.5cm) grazing head shifts
+    kf_old = TargetKalmanFilter(accel_noise_mrad_s2=400.0, measurement_noise=30.8)
+    kf_new = TargetKalmanFilter()
+    shifts = [0.0, 13.0, -13.0, 13.0, -13.0, 11.0, -11.0, 12.0, -12.0]
+    max_vp_old = 0.0
+    max_vp_new = 0.0
+    for idx, dx in enumerate(shifts):
+        t = 100.0 + idx * 0.135
+        _, _, vp_o, _ = kf_old.update_measurement(100.0 + dx, -180.0, t, kinematics=None)
+        _, _, vp_n, _ = kf_new.update_measurement(100.0 + dx, -180.0, t, kinematics=kin_close)
+        max_vp_old = max(max_vp_old, abs(vp_o))
+        max_vp_new = max(max_vp_new, abs(vp_n))
+    assert max_vp_new < (0.60 * max_vp_old)
+
+    # 2. Same 6.5m deer walking briskly at 2.0 m/s (~308 mrad/s) still tracks with low lag
+    kf_walk = TargetKalmanFilter()
+    true_vp = (1000.0 * 2.0) / 6.5
+    for i in range(10):
+        t = 200.0 + i * 0.135
+        kf_walk.update_measurement(true_vp * (i * 0.135), -180.0, t, kinematics=kin_close)
+    p_est, _, vp_est, _ = kf_walk.predict_state(200.0 + 9 * 0.135)
+    assert abs(p_est - true_vp * (9 * 0.135)) < 12.0
+    assert 0.85 * true_vp <= vp_est <= 1.15 * true_vp

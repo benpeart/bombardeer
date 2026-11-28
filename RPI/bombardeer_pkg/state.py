@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Tuple
 
 from bombardeer_pkg.config import BombardeerConfig
 from bombardeer_pkg.control.kalman import TargetKalmanFilter
+from bombardeer_pkg.control.daylight_gate import DaylightSafetyGate
 from bombardeer_pkg.control.site_calibration import SiteCalibrationManager
 from bombardeer_pkg.perception.base import TrackingPolicy, get_default_tracking_policy
 
@@ -97,6 +98,7 @@ class SystemState:
         self.wildlife_detector = None
         self._detectors: Dict[str, object] = {}
         self.site_calibration = SiteCalibrationManager(cfg)
+        self.daylight_gate = DaylightSafetyGate(cfg)
 
         # Lock 0: Engagement mode & active detector
         self._mode_lock = threading.Lock()
@@ -145,6 +147,13 @@ class SystemState:
     def get_turret_mode(self) -> Tuple[str, bool]:
         with self._mode_lock:
             return self._turret_mode, self._calibrate_primed
+
+    def get_armed_substate(self) -> Optional[str]:
+        """Returns 'LIVE', 'NIGHT_SCHEDULE', or None when not in ARMED mode."""
+        mode, _ = self.get_turret_mode()
+        if mode != "ARMED":
+            return None
+        return "LIVE" if self.daylight_gate.is_live_fire_allowed() else "NIGHT_SCHEDULE"
 
     def set_turret_mode(self, new_mode: str, primed: Optional[bool] = None):
         with self._mode_lock:
@@ -292,6 +301,8 @@ class SystemState:
         snap["active_alert"] = snap["last_alert"] if now_mono < snap["alert_until_mono"] else None
         snap["uptime_sec"] = round(now_mono - self.start_mono, 1)
         snap["site_calibration"] = self.site_calibration.get_status_dict()
+        snap["daylight_gate"] = self.daylight_gate.get_status_dict()
+        snap["armed_substate"] = self.get_armed_substate()
         return snap
 
     def get_npu_latency_sec(self) -> float:

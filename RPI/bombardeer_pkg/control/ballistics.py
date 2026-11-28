@@ -36,6 +36,7 @@ def compute_target_kinematics(
     max_vertical_speed_m_s: float = 0.6,
     max_vertical_accel_m_s2: float = 0.5,
     bbox_jitter_pan_px: float = 3.0,
+    body_jitter_pan_m: float = 0.08,
     bbox_jitter_tilt_px: float = 4.5,
     hw_max_v_pan_mrad_s: float = 850.0,
     hw_max_v_tilt_mrad_s: float = 180.0,
@@ -57,7 +58,7 @@ def compute_target_kinematics(
 
     # Pan: lateral running speed & acceleration projected at range r
     max_v_pan = min(hw_max_v_pan_mrad_s, (1000.0 * max_deer_speed_m_s) / r)
-    accel_pan = float(np.clip((1000.0 * max_deer_accel_m_s2) / r, 25.0, 400.0))
+    accel_pan = float(np.clip((1000.0 * max_deer_accel_m_s2) / r, 25.0, 300.0))
 
     # Tilt: exact ground-plane radial motion H*v_r/(r^2 + H^2) + modest vertical bounding
     r2_h2 = (r * r) + (h * h)
@@ -69,8 +70,10 @@ def compute_target_kinematics(
     bound_a_tilt = (1000.0 * max_vertical_accel_m_s2) / r
     accel_tilt = float(np.clip(ground_a_tilt + bound_a_tilt, 12.0, 80.0))
 
-    # Measurement variance from pixel box-center uncertainty and lens mrad/px
-    sigma_pan = max(1.5, bbox_jitter_pan_px * mrad_per_px)
+    # Measurement variance: optical pixel jitter + 1/R grazing head/body articulation shift
+    sigma_pan_px = bbox_jitter_pan_px * mrad_per_px
+    sigma_pan_body = (1000.0 * max(0.0, float(body_jitter_pan_m))) / r
+    sigma_pan = max(1.5, math.hypot(sigma_pan_px, sigma_pan_body))
     sigma_tilt = max(2.5, bbox_jitter_tilt_px * mrad_per_px)
 
     return TargetKinematics(

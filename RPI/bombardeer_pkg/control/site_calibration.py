@@ -95,7 +95,8 @@ def estimate_daylight_horizon_and_roll(
       - confidence: [0.0, 1.0] quality score (0.0 on dark/IR frames)
     """
     h, w = frame_bgr_or_rgb.shape[:2]
-    gray = cv2.cvtColor(frame_bgr_or_rgb, cv2.COLOR_BGR2GRAY) if frame_bgr_or_rgb.ndim == 3 else frame_bgr_or_rgb
+    is_color = (frame_bgr_or_rgb.ndim == 3 and frame_bgr_or_rgb.shape[2] >= 3)
+    gray = cv2.cvtColor(frame_bgr_or_rgb, cv2.COLOR_BGR2GRAY) if is_color else frame_bgr_or_rgb
 
     mean_luma = float(gray.mean())
     std_luma = float(gray.std())
@@ -103,8 +104,8 @@ def estimate_daylight_horizon_and_roll(
         return None, None, 0.0, 0.0
 
     blur = cv2.GaussianBlur(gray, (9, 9), 0).astype(np.float32)
-    gx_raw = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    abs_gx = np.abs(gx_raw)
+    abs_gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    abs_gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
 
     # Exclude far-right barrel zone and lower foreground mount/rail band
     x_start = int(0.05 * w)
@@ -112,30 +113,42 @@ def estimate_daylight_horizon_and_roll(
     y_min = int(0.10 * h)
     y_max = int(0.76 * h)
 
-    # Ground appearance model sampled from lower walkable yard band (58%..76% height)
-    if frame_bgr_or_rgb.ndim == 3:
+    # Shadow-invariant ground appearance model sampled from lower walkable yard band (58%..76%):
+    # Down-weight Lab L* (0.20x) so bright sunlit NoIR grass and dark tree shadows stay in the
+    # same ground cluster while chromaticity (a*, b*) separates sky and trunks/canopy.
+    if is_color:
         lab = cv2.cvtColor(frame_bgr_or_rgb, cv2.COLOR_BGR2LAB).astype(np.float32)
         g_patch = lab[int(0.58 * h):int(0.76 * h), x_start:x_end].reshape(-1, 3)
         g_med = np.median(g_patch, axis=0)
         g_mad = np.median(np.abs(g_patch - g_med), axis=0)
-        d_ground = np.linalg.norm(lab - g_med, axis=2)
-        ground_dist_thresh = max(24.0, float(np.linalg.norm(g_mad)) * 3.2)
+        dl = (lab[:, :, 0] - g_med[0]) * 0.20
+        da = lab[:, :, 1] - g_med[1]
+        db = lab[:, :, 2] - g_med[2]
+        d_ground = np.sqrt(dl * dl + da * da + db * db)
+        w_mad = math.sqrt((0.20 * float(g_mad[0])) ** 2 + float(g_mad[1]) ** 2 + float(g_mad[2]) ** 2)
+        ground_dist_thresh = max(21.0, min(36.0, w_mad * 3.0))
+
+        # Cool/neutral sky cue: prevents bright pink/magenta sunlit NoIR grass (R > B) from triggering SKY
+        b_ch = frame_bgr_or_rgb[:, :, 0].astype(np.float32)
+        r_ch = frame_bgr_or_rgb[:, :, 2].astype(np.float32)
+        is_not_warm_grass = b_ch >= (r_ch - 4.0)
     else:
         g_patch = blur[int(0.58 * h):int(0.76 * h), x_start:x_end]
         g_med = float(np.median(g_patch))
         g_mad = float(np.median(np.abs(g_patch - g_med)))
         d_ground = np.abs(blur - g_med)
-        ground_dist_thresh = max(22.0, g_mad * 3.2)
+        ground_dist_thresh = max(22.0, min(48.0, g_mad * 3.2))
+        is_not_warm_grass = np.ones((h, w), dtype=bool)
 
     n_strips = 24
     strip_edges = np.linspace(x_start, x_end, n_strips + 1, dtype=int)
     strip_y = []
 
-    top_luma_ref = float(np.percentile(blur[:int(0.22 * h), x_start:x_end], 75))
-    sky_thresh = max(125.0, 0.78 * top_luma_ref)
+    top_luma_ref = float(np.percentile(blur[:int(0.22 * h), x_start:x_end], 85))
+    sky_thresh = max(130.0, 0.80 * top_luma_ref)
 
     ground_gx_ref = float(np.median(abs_gx[int(0.60 * h):int(0.76 * h), x_start:x_end]))
-    canopy_gx_thresh = max(25.0, ground_gx_ref * 2.4)
+    canopy_gx_thresh = max(25.0, ground_gx_ref * 2.2)
     kernel = np.ones(17, dtype=np.float32) / 17.0
 
     for i in range(n_strips):
@@ -143,14 +156,18 @@ def estimate_daylight_horizon_and_roll(
         if xe <= xs:
             continue
         col_luma = blur[:, xs:xe].mean(axis=1)
+        col_cool = is_not_warm_grass[:, xs:xe].mean(axis=1) >= 0.5
         col_gx = np.convolve(abs_gx[:, xs:xe].mean(axis=1), kernel, mode="same")
+        col_gy = np.convolve(abs_gy[:, xs:xe].mean(axis=1), kernel, mode="same")
         col_dg = np.convolve(d_ground[:, xs:xe].mean(axis=1), kernel, mode="same")
 
-        is_non_ground = (
-            (col_luma >= sky_thresh)
-            | (col_gx >= canopy_gx_thresh)
-            | (col_dg >= ground_dist_thresh)
-        ).astype(np.float32)
+        is_sky = (col_luma >= sky_thresh) & col_cool
+        is_canopy_tex = (col_gx >= canopy_gx_thresh) | (
+            (col_gx >= 24.0) & (col_gx >= 0.68 * np.maximum(col_gy, 1.0))
+        )
+        is_diff_color = col_dg >= ground_dist_thresh
+
+        is_non_ground = (is_sky | is_canopy_tex | is_diff_color).astype(np.float32)
         cs = np.concatenate([[0.0], np.cumsum(is_non_ground)])
         ys = np.arange(y_min + 20, y_max - 20)
         if ys.size == 0:
@@ -158,6 +175,9 @@ def estimate_daylight_horizon_and_roll(
         above_non_ground = cs[ys] - cs[y_min]
         below_ground = (y_max - ys) - (cs[y_max] - cs[ys])
         best_y = int(ys[int(np.argmax(above_non_ground + below_ground))])
+        # Reject degenerate strip transitions pinned to the extreme top or bottom margins
+        if best_y <= (y_min + 24) or best_y >= (y_max - 24):
+            continue
         strip_y.append(float(best_y))
 
     if len(strip_y) < 4:
@@ -167,8 +187,7 @@ def estimate_daylight_horizon_and_roll(
     med_y = float(np.median(arr_y))
     mad_y = float(np.median(np.abs(arr_y - med_y)))
     inliers = arr_y[np.abs(arr_y - med_y) <= max(25.0, 2.5 * mad_y)]
-    # 35th percentile tracks the actual far ground edge (tree bases) cleanly
-    yard_top_y = float(np.percentile(inliers, 35)) if inliers.size >= 4 else med_y
+    yard_top_y = float(np.median(inliers)) if inliers.size >= 4 else med_y
 
     # Scale to canonical 1280x720 if frame height differs
     y_720 = yard_top_y * (float(cam.frame_height) / float(h))

@@ -1,8 +1,10 @@
+; Test on PC
+cd \src\bombardeer\RPI
 python -m compileall -q bombardeer_pkg
 python -m pytest
-sudo systemctl restart bombardeer.service
 
 ; Deploy all files to RPI
+find bombardeer_pkg tests -name __pycache__ -exec rm -rf {} +
 scp -rp -P 22022 bombardeer.py config.yaml pytest.ini bombardeer_pkg static tests ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/
 
 ; Run on RPI
@@ -11,6 +13,13 @@ find bombardeer_pkg tests -name __pycache__ -exec rm -rf {} +
 python -m compileall -q bombardeer_pkg 
 python -m pytest
 sudo systemctl restart bombardeer.service
+
+
+; copy Images from Bombardeer to PC
+cd \src\bombardeer\
+scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/*20261128* recordings/
+scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/debug_snapshots/*20261128* recordings/debug_snapshots/
+
 
 
 scp -rp -P 22022 bombardeer_pkg\ ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/bombardeer_pkg/

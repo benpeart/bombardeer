@@ -49,14 +49,17 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
     def _mode_payload():
         m, p = state.get_turret_mode()
         cal = getattr(state, "site_calibration", None)
+        dg = state.daylight_gate.get_status_dict()
         return {
             "status": "ok",
             "mode": m,
+            "armed_substate": state.get_armed_substate(),
             "primed": p,
             "detector": state.get_active_detector_type(),
             "hailo_available": state.is_hailo_ready(),
             "armed_allowed": cfg.web.armed_allowed,
             "calibration_active": bool(cal.is_motion_owned()) if cal is not None else False,
+            "daylight_gate": dg,
         }
 
     def _site_cal_payload():
@@ -152,6 +155,16 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
                 log.info(f"[API] Runtime detector switched to {target_detector}")
                 return jsonify(_mode_payload())
 
+            if "night_only_arm" in req:
+                enabled = bool(req["night_only_arm"])
+                state.daylight_gate.set_enabled(enabled)
+                state.set_alert(
+                    "DAYLIGHT GATE: NIGHT-ONLY ARM ENABLED" if enabled else "DAYLIGHT GATE: 24H ARM ENABLED",
+                    duration=3.0,
+                )
+                if not target_mode and not reprime_req:
+                    return jsonify(_mode_payload())
+
             if reprime_req:
                 if cur_mode == "CALIBRATE":
                     state.set_turret_mode("CALIBRATE", primed=True)
@@ -194,7 +207,10 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
             elif target_mode == "CALIBRATE":
                 state.set_alert("CALIBRATION MODE: PRIMED (1-SHOT)", duration=3.0)
             elif target_mode == "ARMED":
-                state.set_alert("WARNING: TURRET ARMED / LIVE FIRE", duration=4.0)
+                if state.daylight_gate.is_live_fire_allowed():
+                    state.set_alert("WARNING: TURRET ARMED / LIVE FIRE", duration=4.0)
+                else:
+                    state.set_alert("ARMED (NIGHT SCHEDULE): Live fire locked until dusk", duration=4.0)
 
             log.warning(f"[MODE TRANSITION] Turret switched to {target_mode}")
             return jsonify(_mode_payload())
@@ -265,6 +281,7 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
             "status": "ok",
             "uptime_sec": health["uptime_sec"],
             "mode": mode,
+            "armed_substate": state.get_armed_substate(),
             "primed": primed,
             "armed_allowed": cfg.web.armed_allowed,
             "detector": state.get_active_detector_type(),
@@ -285,6 +302,7 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
                 "is_firing": is_firing,
             },
             "site_calibration": health.get("site_calibration"),
+            "daylight_gate": health.get("daylight_gate"),
             "recorder_active": health["recorder_active"],
             "recorder_error": health["recorder_error"],
             "free_disk_gb": round(health["free_disk_gb"], 2),

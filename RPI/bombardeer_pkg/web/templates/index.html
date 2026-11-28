@@ -40,6 +40,7 @@
         .pill-on { background: #1f6feb22; color: #58a6ff; border: 1px solid #1f6feb; }
         .pill-cal { background: #d2992222; color: #f0883e; border: 1px solid #d29922; }
         .pill-armed { background: #da363333; color: #f85149; border: 1px solid #da3633; animation: pulse-red 1.2s infinite; }
+        .pill-armed-night { background: #d2992233; color: #f0883e; border: 1px solid #f0883e; }
         .pill-muted { background: #30363d55; color: #8b949e; border: 1px solid #484f58; }
         @keyframes pulse-red { 0%,100% { opacity: 0.85; } 50% { opacity: 1; } }
 
@@ -86,6 +87,7 @@
             color: #ff7b72; font-weight: 800; font-size: 0.74rem; cursor: pointer; position: relative; overflow: hidden;
         }
         .armed-trigger.live-armed { background: #da3633; color: #fff; border-style: solid; animation: pulse-red 1s infinite; }
+        .armed-trigger.night-armed { background: #9e6a03; color: #fff; border-color: #f0883e; border-style: solid; }
         .timeout-bar { position: absolute; bottom: 0; left: 0; height: 3px; background: #f85149; width: 0%; }
 
         .btn-hdr {
@@ -128,6 +130,9 @@
         .btn-site-finish { background: #238636; color: #fff; border-color: #2ea043; }
         .btn-site-danger { color: #ff7b72; border-color: #da363366; }
         .btn-site-verify.active { background: #388bfd33; color: #79c0ff; border-color: #58a6ff; }
+        .btn-night-gate.active { background: #1f6feb22; color: #79c0ff; border-color: #58a6ff; }
+        .btn-night-gate.warn { background: #d2992222; color: #f0883e; border-color: #d29922; }
+        .daylight-meta { font-size: 0.68rem; color: #8b949e; white-space: nowrap; }
 
         .walk-banner {
             margin-top: 7px; padding: 8px 10px; border-radius: 7px;
@@ -225,6 +230,8 @@
             </div>
         </div>
         <div class="header-actions">
+            <span id="daylightMeta" class="daylight-meta" title="Solar elevation daylight safety gate"></span>
+            <button id="btnNightGate" class="btn-hdr btn-night-gate active" onclick="toggleNightOnlyArm()" title="Toggle solar-elevation daylight live-fire lockout">Night Arm: ON</button>
             <button class="btn-hdr" onclick="toggleMaximize()">⛶ Fullscreen</button>
         </div>
     </div>
@@ -355,6 +362,7 @@
 </div>
 <script>
 let currentMode = "OFF", isPrimed = false, currentDetector = "WILDLIFE", hailoAvailable = true, armedAllowed = false;
+let armedSubstate = null, nightOnlyArm = true;
 let calibrationActive = false, verifyOverlayOn = false, siteDetailsOpen = false;
 let lastSiteData = null;
 let coverOpen = false, coverTimer = null, timerStart = 0;
@@ -395,6 +403,13 @@ function handleCalibrateClick() {
 }
 function requestDetector(det) { postApi({ detector: det }); }
 function requestMode(mode) { postApi({ mode: mode }); }
+function toggleNightOnlyArm() { postApi({ night_only_arm: !nightOnlyArm }); }
+function formatLocalTime(unixSec) {
+    if (unixSec == null) return "";
+    try {
+        return new Date(unixSec * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    } catch (e) { return ""; }
+}
 
 function updateUIState(d) {
     const modeChanged = (d.mode !== currentMode);
@@ -403,6 +418,30 @@ function updateUIState(d) {
     if (typeof d.hailo_available === "boolean") hailoAvailable = d.hailo_available;
     if (typeof d.armed_allowed === "boolean") armedAllowed = d.armed_allowed;
     if (typeof d.calibration_active === "boolean") calibrationActive = d.calibration_active;
+    armedSubstate = d.armed_substate || null;
+
+    const dg = d.daylight_gate || null;
+    if (dg) {
+        nightOnlyArm = !!dg.enabled;
+        const btnNg = document.getElementById("btnNightGate");
+        const metaEl = document.getElementById("daylightMeta");
+        btnNg.textContent = nightOnlyArm ? "Night Arm: ON" : "Night Arm: 24H";
+        btnNg.classList.toggle("active", nightOnlyArm && !dg.daylight_standby);
+        btnNg.classList.toggle("warn", nightOnlyArm && !!dg.daylight_standby);
+        const sunStr = (dg.sun_elevation_deg != null) ? `Sun ${dg.sun_elevation_deg >= 0 ? "+" : ""}${dg.sun_elevation_deg.toFixed(1)}°` : "";
+        const nextStr = formatLocalTime(dg.next_transition_unix);
+        if (!nightOnlyArm) {
+            metaEl.textContent = sunStr ? `${sunStr} · 24h` : "24h Arm";
+        } else if (dg.reason === "LOCATION_UNKNOWN") {
+            metaEl.textContent = "Locating (safe)";
+        } else if (dg.reason === "CLOCK_UNSYNCED") {
+            metaEl.textContent = "Clock unsynced (safe)";
+        } else if (dg.daylight_standby) {
+            metaEl.textContent = nextStr ? `${sunStr} · Live ~${nextStr}` : `${sunStr} · Daylight Safe`;
+        } else {
+            metaEl.textContent = nextStr ? `${sunStr} · Safe ~${nextStr}` : `${sunStr} · Night Window`;
+        }
+    }
 
     const badge = document.getElementById("modeBadge"), btnOff = document.getElementById("btnOff"),
           btnOn = document.getElementById("btnOn"), btnCal = document.getElementById("btnCal"),
@@ -414,7 +453,7 @@ function updateUIState(d) {
     document.getElementById("btnDetWildlife").classList.toggle("disabled", !hailoAvailable);
 
     btnOff.classList.remove("active"); btnOn.classList.remove("active");
-    btnCal.classList.remove("active", "locked"); trigger.classList.remove("live-armed");
+    btnCal.classList.remove("active", "locked"); trigger.classList.remove("live-armed", "night-armed");
     btnOn.disabled = calibrationActive;
     btnCal.disabled = calibrationActive;
     badge.className = "status-pill";
@@ -441,9 +480,15 @@ function updateUIState(d) {
         btnCal.classList.add("active"); btnCal.textContent = isPrimed ? "PRIMED" : "RE-PRIME";
         cover.classList.add("disabled"); coverLabel.textContent = "TESTING"; snapCoverClosed();
     } else if (currentMode === "ARMED") {
-        badge.textContent = "ARMED / LIVE"; badge.classList.add("pill-armed");
         btnCal.textContent = "1-SHOT"; btnCal.classList.add("locked");
-        cover.classList.add("flipped"); trigger.classList.add("live-armed"); triggerLabel.textContent = "DISARM";
+        cover.classList.add("flipped");
+        if (armedSubstate === "NIGHT_SCHEDULE") {
+            badge.textContent = "ARMED (NIGHT SCHEDULE)"; badge.classList.add("pill-armed-night");
+            trigger.classList.add("night-armed"); triggerLabel.textContent = "DISARM (NIGHT)";
+        } else {
+            badge.textContent = "ARMED / LIVE"; badge.classList.add("pill-armed");
+            trigger.classList.add("live-armed"); triggerLabel.textContent = "DISARM";
+        }
     }
 }
 
