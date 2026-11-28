@@ -258,6 +258,19 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
         elif action == "cancel":
             cal.cancel_calibration(state)
             ok, msg = True, "Calibration canceled."
+        elif action == "pin_landmark":
+            try:
+                x_720 = float(data["x_720"])
+                y_720 = float(data["y_720"])
+                range_m = float(data["range_m"])
+            except (KeyError, TypeError, ValueError):
+                return jsonify({"status": "error", "ok": False, "message": "x_720, y_720, and range_m are required"}), 400
+            cur_pan, cur_tilt, _, _ = state.get_instantaneous_telemetry()
+            pin_pan = float(data.get("pan_mrad", cur_pan))
+            pin_tilt = float(data.get("tilt_mrad", cur_tilt))
+            ok, msg = cal.set_landmark_pin(x_720, y_720, pin_tilt, range_m, pan_mrad=pin_pan, state=state)
+        elif action == "clear_landmark":
+            ok, msg = cal.clear_landmark_pin(state=state)
         elif action == "reset":
             trigger_sweep = bool(data.get("trigger_sweep", True))
             cal.reset_calibration(trigger_sweep=trigger_sweep)

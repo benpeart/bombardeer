@@ -48,6 +48,7 @@ class SiteCalibrationData:
     walk_test_samples: int = 0
     walk_test_residual_mrad: float = 0.0
     passive_samples: int = 0
+    landmark_pin: Optional[Dict[str, float]] = None
 
 
 def compute_scene_fingerprint(frame_bgr_or_rgb: np.ndarray) -> List[float]:
@@ -225,6 +226,8 @@ def fit_ground_plane_huber(
     min_height_m: float = 0.35,
     max_height_m: float = 6.0,
     max_abs_slope_mrad: float = 250.0,
+    sample_weights: Optional[List[float]] = None,
+    weight_by_depth: bool = True,
 ) -> Optional[Tuple[float, float, float]]:
     """
     Exact projective Huber-IRLS fit of the ground plane equation:
@@ -238,7 +241,7 @@ def fit_ground_plane_huber(
 
     u = np.asarray(inv_z_samples, dtype=np.float64)
     v = np.asarray(tan_dep_samples, dtype=np.float64)
-    valid = np.isfinite(u) & np.isfinite(v) & (u > 0.01) & (u < 0.60)
+    valid = np.isfinite(u) & np.isfinite(v) & (u > 0.005) & (u < 0.60)
     u = u[valid]
     v = v[valid]
     if u.size < min_samples:
@@ -249,12 +252,22 @@ def fit_ground_plane_huber(
     if depth_span < min_depth_span_m:
         return None
 
-    A = np.column_stack([np.ones_like(u), u])
-    w = np.ones_like(u)
-    sol = np.zeros(2, dtype=np.float64)
-    delta = 0.015  # ~15 mrad Huber threshold
+    if sample_weights is not None and len(sample_weights) == len(inv_z_samples):
+        base_w = np.asarray(sample_weights, dtype=np.float64)[valid]
+        base_w = np.where(np.isfinite(base_w) & (base_w > 0.0), base_w, 1.0)
+    elif weight_by_depth:
+        # Give distant samples (15-40m) stronger leverage on the ground_slope intercept
+        base_w = np.clip(np.sqrt(depths / 10.0), 0.75, 2.2)
+    else:
+        base_w = np.ones_like(u)
 
-    for _ in range(8):
+    A = np.column_stack([np.ones_like(u), u])
+    w = base_w.copy()
+    sol = np.zeros(2, dtype=np.float64)
+    delta = 0.012  # ~12 mrad Huber threshold
+
+    # Stage 1: 6 convex Huber IRLS iterations for a globally convergent initial fit
+    for _ in range(6):
         sw = np.sqrt(w)
         Aw = A * sw[:, None]
         vw = v * sw
@@ -264,7 +277,27 @@ def fit_ground_plane_huber(
             return None
         resid = v - (A @ sol)
         abs_r = np.abs(resid)
-        w = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-9))
+        huber_w = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-9))
+        w = base_w * huber_w
+
+    # Stage 2: 4 redescending Tukey biweight polish iterations so high-leverage
+    # crouched or corrupted PERSON boxes receive zero weight instead of pulling slope
+    resid = v - (A @ sol)
+    mad = float(np.median(np.abs(resid)))
+    c_tukey = max(0.025, 4.685 * 1.4826 * mad)
+    for _ in range(4):
+        abs_r = np.abs(v - (A @ sol))
+        ratio = abs_r / c_tukey
+        tukey_w = np.where(ratio < 1.0, (1.0 - ratio * ratio) ** 2, 0.0)
+        w_try = base_w * tukey_w
+        if np.count_nonzero(w_try > 1e-6) < max(4, min_samples // 2):
+            break
+        w = w_try
+        sw = np.sqrt(w)
+        try:
+            sol, _, _, _ = np.linalg.lstsq(A * sw[:, None], v * sw, rcond=None)
+        except np.linalg.LinAlgError:
+            break
 
     tan_slope = float(sol[0])
     height_m = float(sol[1])
@@ -320,6 +353,7 @@ class SiteCalibrationManager:
     PASSIVE_MIN_DEPTH_SPAN_M = 5.0
     SITE_FINGERPRINT_MATCH_CORR = 0.65
     ROLL_WARN_MRAD = 44.0  # ~2.5 deg
+    WALK_TEST_BOX_PAD_PX = 1.0  # Compensates slight YOLOv9 top/bottom PERSON box padding
 
     def __init__(self, cfg: BombardeerConfig, cal_path: Optional[str] = None, auto_boot_sweep: bool = True):
         self.cfg = cfg
@@ -383,6 +417,9 @@ class SiteCalibrationManager:
             d.walk_test_samples = int(raw.get("walk_test_samples", 0))
             d.walk_test_residual_mrad = float(raw.get("walk_test_residual_mrad", 0.0))
             d.passive_samples = int(raw.get("passive_samples", 0))
+            raw_pin = raw.get("landmark_pin")
+            if isinstance(raw_pin, dict) and "range_m" in raw_pin and "tan_dep" in raw_pin:
+                d.landmark_pin = {str(k): float(v) for k, v in raw_pin.items()}
             log.info(
                 f"[SITE-CAL] Loaded {self.cal_path} | Sweep:{d.boot_sweep_completed} "
                 f"Metric:{d.metric_source} H:{d.camera_mount_height_m} Slope:{d.ground_slope_mrad} Roll:{d.roll_mrad:.1f}mrad"
@@ -456,6 +493,7 @@ class SiteCalibrationManager:
                 "walk_test_depth_span_m": span,
                 "walk_test_residual_mrad": round(self.data.walk_test_residual_mrad, 2),
                 "passive_samples": len(self._passive_inv_z) if self.data.metric_source == "UNSET" else self.data.passive_samples,
+                "landmark_pin": dict(self.data.landmark_pin) if self.data.landmark_pin else None,
             }
 
     # --- Optics & Ground-Plane Projections for Runtime Consumers ---
@@ -485,7 +523,7 @@ class SiteCalibrationManager:
             roll = float(self.data.roll_mrad)
 
             if (
-                self.data.metric_source in ("WALK_TEST", "PASSIVE_STADIA")
+                self.data.metric_source in ("WALK_TEST", "PASSIVE_STADIA", "LANDMARK_PIN")
                 and self.data.camera_mount_height_m is not None
                 and self.data.ground_slope_mrad is not None
             ):
@@ -571,11 +609,22 @@ class SiteCalibrationManager:
                 return False, "No walk-test is currently active."
             self._walk_active = False
             n = len(self._walk_inv_z)
+            inv_z_fit = list(self._walk_inv_z)
+            tan_dep_fit = list(self._walk_tan_dep)
+            weights_fit = [
+                max(0.75, min(2.2, math.sqrt((1.0 / max(1e-3, u)) / 10.0)))
+                for u in inv_z_fit
+            ]
+            if self.data.landmark_pin and self.data.landmark_pin.get("range_m", 0.0) >= 5.0:
+                inv_z_fit.append(1.0 / float(self.data.landmark_pin["range_m"]))
+                tan_dep_fit.append(float(self.data.landmark_pin["tan_dep"]))
+                weights_fit.append(4.0)
             fit = fit_ground_plane_huber(
-                self._walk_inv_z,
-                self._walk_tan_dep,
+                inv_z_fit,
+                tan_dep_fit,
                 min_samples=self.WALK_TEST_MIN_SAMPLES,
                 min_depth_span_m=self.WALK_TEST_MIN_DEPTH_SPAN_M,
+                sample_weights=weights_fit,
             )
             if fit is None:
                 depths = [1.0 / u for u in self._walk_inv_z if u > 0.01]
@@ -604,6 +653,82 @@ class SiteCalibrationManager:
         log.info(f"[SITE-CAL] {msg}")
         if state is not None:
             state.set_alert(msg, duration=6.0)
+        return True, msg
+
+    def set_landmark_pin(
+        self,
+        x_720: float,
+        y_720: float,
+        tilt_mrad: float,
+        range_m: float,
+        pan_mrad: float = 0.0,
+        state=None,
+    ) -> Tuple[bool, str]:
+        """
+        Anchors ground_slope_mrad using a single operator-clicked ground-contact
+        landmark at a known distance (optimal: 35-45 yards / 32-41 m). Works at
+        any site without assuming a specific object type.
+        """
+        cam, optics = self.cfg.camera, self.cfg.optics
+        r_m = float(range_m)
+        if not (5.0 <= r_m <= 150.0):
+            return False, "Landmark distance must be between 5 m (16 ft) and 150 m (164 yd)."
+        if not (0.0 <= float(x_720) <= float(cam.frame_width) and 0.0 <= float(y_720) <= float(cam.frame_height)):
+            return False, "Landmark pixel coordinates are out of frame bounds."
+
+        with self._lock:
+            roll_mrad = float(self.data.roll_mrad)
+            h_cam = (
+                float(self.data.camera_mount_height_m)
+                if self.data.camera_mount_height_m is not None
+                else float(optics.camera_mount_height_m)
+            )
+
+        roll_dy = (float(x_720) - cam.optical_center[0]) * math.tan(roll_mrad / 1000.0) if abs(roll_mrad) > 1e-4 else 0.0
+        alpha = float(tilt_mrad) / 1000.0
+        dep_pin = math.atan2((float(y_720) - roll_dy) - cam.optical_center[1], optics.focal_length_px) - alpha
+        tan_dep = math.tan(dep_pin)
+        tan_slope = tan_dep - (h_cam / r_m)
+        slope_mrad = math.atan(tan_slope) * 1000.0
+        if abs(slope_mrad) > 250.0:
+            return False, f"Landmark implies unrealistic slope ({slope_mrad:+.1f} mrad); check distance or click ground base."
+
+        pin_record = {
+            "x_720": round(float(x_720), 1),
+            "y_720": round(float(y_720), 1),
+            "pan_mrad": round(float(pan_mrad), 1),
+            "tilt_mrad": round(float(tilt_mrad), 1),
+            "range_m": round(r_m, 2),
+            "tan_dep": round(tan_dep, 6),
+        }
+
+        with self._lock:
+            self.data.landmark_pin = pin_record
+            self.data.ground_slope_mrad = slope_mrad
+            if self.data.camera_mount_height_m is None:
+                self.data.camera_mount_height_m = h_cam
+            if self.data.metric_source == "UNSET":
+                self.data.metric_source = "LANDMARK_PIN"
+            self._save_unlocked()
+
+        msg = f"LANDMARK PINNED ({r_m:.1f}m / {r_m / 0.9144:.1f}yd): Slope locked to {slope_mrad:+.1f} mrad (H={h_cam:.2f}m)"
+        log.info(f"[SITE-CAL] {msg}")
+        if state is not None:
+            state.set_alert(msg, duration=5.0)
+        return True, msg
+
+    def clear_landmark_pin(self, state=None) -> Tuple[bool, str]:
+        with self._lock:
+            had_pin = self.data.landmark_pin is not None
+            self.data.landmark_pin = None
+            if self.data.metric_source == "LANDMARK_PIN":
+                self.data.metric_source = "UNSET"
+                self.data.camera_mount_height_m = None
+                self.data.ground_slope_mrad = None
+            self._save_unlocked()
+        msg = "Landmark range pin cleared." if had_pin else "No landmark pin was set."
+        if state is not None and had_pin:
+            state.set_alert("LANDMARK PIN CLEARED", duration=3.0)
         return True, msg
 
     def cancel_calibration(self, state=None):
@@ -833,11 +958,16 @@ class SiteCalibrationManager:
 
         bx1, by1, bx2, by2 = standing_persons[0]
 
+        bh_raw = float(by2 - by1)
+        pad_px = min(self.WALK_TEST_BOX_PAD_PX, 0.04 * bh_raw)
+        by1_eff = float(by1) + pad_px
+        by2_eff = float(by2) - pad_px
+
         xc = 0.5 * float(bx1 + bx2)
         roll_dy = (xc - cam.optical_center[0]) * math.tan(roll_mrad / 1000.0) if abs(roll_mrad) > 1e-4 else 0.0
         alpha = float(tilt_at_cap) / 1000.0
-        dep_f = math.atan2((float(by2) - roll_dy) - cam.optical_center[1], optics.focal_length_px) - alpha
-        dep_h = math.atan2((float(by1) - roll_dy) - cam.optical_center[1], optics.focal_length_px) - alpha
+        dep_f = math.atan2((by2_eff - roll_dy) - cam.optical_center[1], optics.focal_length_px) - alpha
+        dep_h = math.atan2((by1_eff - roll_dy) - cam.optical_center[1], optics.focal_length_px) - alpha
 
         inv_z = (math.tan(dep_f) - math.tan(dep_h)) / op_h
         if not (0.02 <= inv_z <= 0.35):  # ~2.8m to 50m operator distance

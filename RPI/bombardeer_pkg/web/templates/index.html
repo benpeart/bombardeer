@@ -60,6 +60,7 @@
             pointer-events: none; z-index: 4; display: none;
         }
         .verify-overlay-svg.visible { display: block; }
+        .verify-overlay-svg.pin-active { pointer-events: auto; cursor: crosshair; }
 
         .controls-panel { width: 100%; display: grid; grid-template-columns: 1fr 1fr 1.3fr 1.5fr; gap: 6px; margin-top: 7px; }
         .btn-base { border-radius: 7px; font-size: 0.78rem; font-weight: 700; cursor: pointer; min-height: 36px; border: 1px solid transparent; }
@@ -130,6 +131,19 @@
         .btn-site-finish { background: #238636; color: #fff; border-color: #2ea043; }
         .btn-site-danger { color: #ff7b72; border-color: #da363366; }
         .btn-site-verify.active { background: #388bfd33; color: #79c0ff; border-color: #58a6ff; }
+        .btn-site-pin.active { background: #8957e5; color: #fff; border-color: #a371f7; }
+        .pin-banner {
+            margin-top: 7px; padding: 7px 10px; border-radius: 7px;
+            background: #8957e51a; border: 1px solid #a371f7; display: none;
+            align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+        }
+        .pin-banner.visible { display: flex; }
+        .pin-inputs { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+        .pin-inputs input, .pin-inputs select {
+            background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
+            border-radius: 5px; padding: 3px 6px; font-size: 0.74rem; font-weight: 700;
+        }
+        .pin-inputs input { width: 64px; text-align: center; }
         .btn-night-gate.active { background: #1f6feb22; color: #79c0ff; border-color: #58a6ff; }
         .btn-night-gate.warn { background: #d2992222; color: #f0883e; border-color: #d29922; }
         .daylight-meta { font-size: 0.68rem; color: #8b949e; white-space: nowrap; }
@@ -240,7 +254,7 @@
         <button class="fs-kill-btn" onclick="requestMode('OFF')">SAFE / DISARM</button>
         <button id="btnFsVerify" class="fs-verify-btn" onclick="toggleVerifyOverlay()">Verify Grid: OFF</button>
         <img id="streamImg" src="/video_feed" alt="Live Targeting Feed">
-        <svg id="siteVerifyOverlay" class="verify-overlay-svg" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid meet"></svg>
+        <svg id="siteVerifyOverlay" class="verify-overlay-svg" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid meet" onclick="handleVerifyOverlayClick(event)"></svg>
     </div>
 
     <div class="controls-panel">
@@ -270,6 +284,8 @@
                 <button id="btnWalkFinish" class="btn-site btn-site-finish" style="display:none;" onclick="finishWalkCalibration()">Finish Walk</button>
                 <button id="btnCalCancel" class="btn-site btn-site-danger" style="display:none;" onclick="cancelSiteCalibration()">Cancel</button>
                 <button id="btnSiteVerify" class="btn-site btn-site-verify" onclick="toggleVerifyOverlay()">Verify Grid</button>
+                <button id="btnPinRange" class="btn-site btn-site-pin" onclick="togglePinMode()">Pin Range</button>
+                <button id="btnClearPin" class="btn-site btn-site-danger" style="display:none;" onclick="clearLandmarkPin()">Clear Pin</button>
                 <button id="btnSiteSweep" class="btn-site" onclick="triggerBootSweep()">Boot Sweep</button>
                 <button id="btnSiteReset" class="btn-site btn-site-danger" onclick="resetSiteCalibration()">Reset</button>
                 <button id="btnToggleDetails" class="btn-site" onclick="toggleSiteDetails()">Details ▾</button>
@@ -296,6 +312,19 @@
                         <div id="walkSpanMinMark" class="progress-min-mark" style="left:72.7%;"></div>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <div id="pinBanner" class="pin-banner">
+            <span class="walk-banner-msg" style="color:#d2a8ff;">PIN RANGE: Enter known distance (35–45 yd ideal), then click that ground point on the video.</span>
+            <div class="pin-inputs">
+                <input id="pinDistVal" type="number" min="5" max="450" step="0.5" value="40">
+                <select id="pinDistUnit">
+                    <option value="yd" selected>yd</option>
+                    <option value="ft">ft</option>
+                    <option value="m">m</option>
+                </select>
+                <button class="btn-site" onclick="togglePinMode(false)">Done</button>
             </div>
         </div>
 
@@ -363,7 +392,7 @@
 <script>
 let currentMode = "OFF", isPrimed = false, currentDetector = "WILDLIFE", hailoAvailable = true, armedAllowed = false;
 let armedSubstate = null, nightOnlyArm = true;
-let calibrationActive = false, verifyOverlayOn = false, siteDetailsOpen = false;
+let calibrationActive = false, verifyOverlayOn = false, pinModeActive = false, siteDetailsOpen = false;
 let lastSiteData = null;
 let coverOpen = false, coverTimer = null, timerStart = 0;
 const TIMEOUT_MS = 4000;
@@ -437,9 +466,10 @@ function updateUIState(d) {
         } else if (dg.reason === "CLOCK_UNSYNCED") {
             metaEl.textContent = "Clock unsynced (safe)";
         } else if (dg.daylight_standby) {
-            metaEl.textContent = nextStr ? `${sunStr} · Live ~${nextStr}` : `${sunStr} · Daylight Safe`;
+            metaEl.textContent = nextStr ? `${sunStr} · Safe until ~${nextStr}` : `${sunStr} · Daylight Safe`;
         } else {
-            metaEl.textContent = nextStr ? `${sunStr} · Safe ~${nextStr}` : `${sunStr} · Night Window`;
+            const nightLbl = (currentMode === "ARMED") ? "Live" : "Night window";
+            metaEl.textContent = nextStr ? `${sunStr} · ${nightLbl} until ~${nextStr}` : `${sunStr} · ${nightLbl}`;
         }
     }
 
@@ -554,10 +584,39 @@ function toggleSiteDetails() {
 }
 function toggleVerifyOverlay(forceVal) {
     verifyOverlayOn = (typeof forceVal === "boolean") ? forceVal : !verifyOverlayOn;
+    if (!verifyOverlayOn && pinModeActive) togglePinMode(false);
     document.getElementById("siteVerifyOverlay").classList.toggle("visible", verifyOverlayOn);
     document.getElementById("btnSiteVerify").classList.toggle("active", verifyOverlayOn);
     document.getElementById("btnFsVerify").textContent = verifyOverlayOn ? "Verify Grid: ON" : "Verify Grid: OFF";
     if (verifyOverlayOn && lastSiteData) renderVerifyOverlay(lastSiteData);
+}
+function togglePinMode(forceVal) {
+    pinModeActive = (typeof forceVal === "boolean") ? forceVal : !pinModeActive;
+    if (pinModeActive && !verifyOverlayOn) toggleVerifyOverlay(true);
+    document.getElementById("siteVerifyOverlay").classList.toggle("pin-active", pinModeActive);
+    document.getElementById("btnPinRange").classList.toggle("active", pinModeActive);
+    document.getElementById("pinBanner").classList.toggle("visible", pinModeActive);
+}
+function clearLandmarkPin() {
+    postSiteCal({ action: "clear_landmark" });
+}
+function handleVerifyOverlayClick(evt) {
+    if (!pinModeActive) return;
+    evt.stopPropagation();
+    const svg = document.getElementById("siteVerifyOverlay");
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const x720 = ((evt.clientX - rect.left) / rect.width) * 1280.0;
+    const y720 = ((evt.clientY - rect.top) / rect.height) * 720.0;
+    const rawVal = parseFloat(document.getElementById("pinDistVal").value);
+    const unit = document.getElementById("pinDistUnit").value;
+    if (!isFinite(rawVal) || rawVal <= 0) {
+        showSiteFeedback("Enter a valid positive distance before clicking a landmark.", true);
+        return;
+    }
+    const rangeM = unit === "yd" ? (rawVal * 0.9144) : (unit === "ft" ? (rawVal * 0.3048) : rawVal);
+    togglePinMode(false);
+    postSiteCal({ action: "pin_landmark", x_720: x720, y_720: y720, range_m: rangeM });
 }
 
 function updateSiteCalUI(d) {
@@ -579,6 +638,8 @@ function updateSiteCalUI(d) {
         pill.textContent = "LOCKED (WALK-TEST)"; pill.classList.add("pill-off");
     } else if (cal.metric_source === "PASSIVE_STADIA") {
         pill.textContent = "LOCKED (PASSIVE)"; pill.classList.add("pill-on");
+    } else if (cal.metric_source === "LANDMARK_PIN") {
+        pill.textContent = "LOCKED (PIN)"; pill.classList.add("pill-on");
     } else if (cal.boot_sweep_completed) {
         pill.textContent = "TREELINE ONLY (STADIA)"; pill.classList.add("pill-cal");
     } else {
@@ -593,6 +654,8 @@ function updateSiteCalUI(d) {
     document.getElementById("btnCalCancel").style.display = (walkActive || sweeping) ? "inline-block" : "none";
     document.getElementById("btnSiteSweep").disabled = walkActive || sweeping;
     document.getElementById("btnSiteReset").disabled = walkActive || sweeping;
+    document.getElementById("btnPinRange").disabled = walkActive || sweeping;
+    document.getElementById("btnClearPin").style.display = cal.landmark_pin ? "inline-block" : "none";
 
     const wb = document.getElementById("walkBanner");
     wb.classList.toggle("visible", walkActive);
@@ -849,6 +912,23 @@ function renderVerifyOverlay(d) {
                 out += `<line x1="${rx - 8}" y1="${yFoot.toFixed(1)}" x2="${rx + 8}" y2="${yFoot.toFixed(1)}" stroke="#3fb950" stroke-width="2.5"/>`;
                 out += `<rect x="${rx + 10}" y="${(yMid - 11).toFixed(1)}" width="122" height="22" rx="4" fill="rgba(13,17,23,0.82)" stroke="#3fb950" stroke-width="1"/>`;
                 out += `<text x="${rx + 71}" y="${(yMid + 4).toFixed(1)}" text-anchor="middle" fill="#3fb950" font-size="12.5" font-weight="700">1.0m deer @ 20m</text>`;
+            }
+        }
+    }
+
+    // 4b. Saved Landmark Range Pin Marker (reprojected for live tilt)
+    if (cal.landmark_pin && cal.landmark_pin.tan_dep != null && cal.landmark_pin.range_m != null) {
+        const pin = cal.landmark_pin;
+        const px = pin.x_720 != null ? pin.x_720 : ocX;
+        const depLive = Math.atan(pin.tan_dep) + (tilt / 1000.0);
+        if (depLive > -1.35 && depLive < 1.35) {
+            const py = ocY + f * Math.tan(depLive) + (px - ocX) * tanRoll;
+            if (py > 20 && py < H_PX - 15) {
+                const pYd = (pin.range_m / 0.9144).toFixed(0);
+                out += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="8" fill="none" stroke="#d2a8ff" stroke-width="2.5"/>`;
+                out += `<line x1="${(px - 14).toFixed(1)}" y1="${py.toFixed(1)}" x2="${(px + 14).toFixed(1)}" y2="${py.toFixed(1)}" stroke="#d2a8ff" stroke-width="2"/>`;
+                out += `<line x1="${px.toFixed(1)}" y1="${(py - 14).toFixed(1)}" x2="${px.toFixed(1)}" y2="${(py + 14).toFixed(1)}" stroke="#d2a8ff" stroke-width="2"/>`;
+                out += `<text x="${(px + 14).toFixed(1)}" y="${(py - 8).toFixed(1)}" fill="#d2a8ff" font-size="13" font-weight="700" stroke="#000" stroke-width="3" paint-order="stroke">PIN ${pYd}yd (${pin.range_m.toFixed(1)}m)</text>`;
             }
         }
     }

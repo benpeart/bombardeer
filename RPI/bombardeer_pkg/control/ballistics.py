@@ -231,7 +231,16 @@ def evaluate_ground_plane(
         est_height_m = (bh_px * r_ground) / optics.focal_length_px
         if est_height_m > max_animal_height_m:
             return False, f"HEIGHT({est_height_m:.2f}m)", stadia_range_m
-        r_fused = (0.70 * r_ground) + (0.30 * stadia_range_m)
+        # Inverse-variance range fusion: ground-plane relative error grows as
+        # sigma_theta / net_dep (1/theta^2 range sensitivity at long range), while
+        # stadia relative error (~18% from deer posture/size) stays roughly constant.
+        net_dep_rad = max(0.025, net_dep_mrad / 1000.0)
+        rel_sigma_gnd = 0.015 / net_dep_rad
+        rel_sigma_stadia = 0.18
+        var_g = rel_sigma_gnd * rel_sigma_gnd
+        var_s = rel_sigma_stadia * rel_sigma_stadia
+        w_ground = var_s / (var_g + var_s)
+        r_fused = (w_ground * r_ground) + ((1.0 - w_ground) * stadia_range_m)
         clamped = float(np.clip(r_fused, optics.min_valid_range_m, optics.max_valid_range_m))
         return True, None, clamped
 
