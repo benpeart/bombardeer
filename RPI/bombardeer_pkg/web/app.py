@@ -272,7 +272,7 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
         elif action == "clear_landmark":
             ok, msg = cal.clear_landmark_pin(state=state)
         elif action == "reset":
-            trigger_sweep = bool(data.get("trigger_sweep", True))
+            trigger_sweep = bool(data.get("trigger_sweep", False))
             cal.reset_calibration(trigger_sweep=trigger_sweep)
             state.set_alert("SITE CALIBRATION RESET", duration=3.0)
             ok, msg = True, "Site calibration reset; daylight sweep scheduled."

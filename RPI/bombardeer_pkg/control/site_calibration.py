@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -355,7 +356,7 @@ class SiteCalibrationManager:
     ROLL_WARN_MRAD = 44.0  # ~2.5 deg
     WALK_TEST_BOX_PAD_PX = 1.0  # Compensates slight YOLOv9 top/bottom PERSON box padding
 
-    def __init__(self, cfg: BombardeerConfig, cal_path: Optional[str] = None, auto_boot_sweep: bool = True):
+    def __init__(self, cfg: BombardeerConfig, cal_path: Optional[str] = None, auto_boot_sweep: bool = False):
         self.cfg = cfg
         self.cal_path = cal_path or os.path.join(cfg.base_dir, "site_calibration.json")
         self.auto_boot_sweep = bool(auto_boot_sweep)
@@ -394,14 +395,23 @@ class SiteCalibrationManager:
     # --- Persistence ---
 
     def _load(self):
-        if not os.path.exists(self.cal_path):
-            return
+        """Load site_calibration.json, falling back to the .bak copy if the primary is missing/corrupt
+        (e.g. truncated by a power loss)."""
+        for path in (self.cal_path, f"{self.cal_path}.bak"):
+            if not os.path.exists(path):
+                continue
+            if self._load_from(path):
+                if path != self.cal_path:
+                    log.warning(f"[SITE-CAL] Primary calibration unreadable; restored from {path}")
+                return
+
+    def _load_from(self, path: str) -> bool:
         try:
-            with open(self.cal_path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
             if not isinstance(raw, dict):
-                return
-            d = self.data
+                return False
+            d = SiteCalibrationData()
             d.version = int(raw.get("version", 1))
             d.updated_unix = float(raw.get("updated_unix", 0.0))
             d.boot_sweep_completed = bool(raw.get("boot_sweep_completed", False))
@@ -420,25 +430,51 @@ class SiteCalibrationManager:
             raw_pin = raw.get("landmark_pin")
             if isinstance(raw_pin, dict) and "range_m" in raw_pin and "tan_dep" in raw_pin:
                 d.landmark_pin = {str(k): float(v) for k, v in raw_pin.items()}
+            self.data = d
             log.info(
-                f"[SITE-CAL] Loaded {self.cal_path} | Sweep:{d.boot_sweep_completed} "
+                f"[SITE-CAL] Loaded {path} | Sweep:{d.boot_sweep_completed} "
                 f"Metric:{d.metric_source} H:{d.camera_mount_height_m} Slope:{d.ground_slope_mrad} Roll:{d.roll_mrad:.1f}mrad"
             )
+            return True
         except Exception as exc:
-            log.warning(f"[SITE-CAL] Failed to load {self.cal_path}: {exc}")
+            log.warning(f"[SITE-CAL] Failed to load {path}: {exc}")
+            return False
 
     def _save_unlocked(self):
+        """Power-loss-safe save: write temp file, fsync, keep previous good copy as .bak, atomic rename, fsync dir."""
         self.data.updated_unix = time.time()
         parent = os.path.dirname(os.path.abspath(self.cal_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
         tmp_path = f"{self.cal_path}.tmp"
+        bak_path = f"{self.cal_path}.bak"
         try:
             with open(tmp_path, "w", encoding="utf-8") as fh:
                 json.dump(asdict(self.data), fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if os.path.exists(self.cal_path):
+                try:
+                    shutil.copyfile(self.cal_path, bak_path)
+                except OSError:
+                    pass
             os.replace(tmp_path, self.cal_path)
+            try:
+                dir_fd = os.open(parent or ".", os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except (OSError, AttributeError):
+                pass  # Directory fsync unsupported (e.g. Windows)
         except Exception as exc:
             log.error(f"[SITE-CAL] Failed to save {self.cal_path}: {exc}")
+
+    def _idle_sweep_state(self) -> str:
+        """Sweep state to fall back to when a sweep/walk is cancelled: never auto-schedules a sweep unless opted in."""
+        if self.data.boot_sweep_completed:
+            return "DONE"
+        return "PENDING_DAYLIGHT" if self.auto_boot_sweep else "IDLE"
 
     # --- Motion Ownership & Status ---
 
@@ -587,7 +623,7 @@ class SiteCalibrationManager:
         state.command_bus.clear_motion()
 
         with self._lock:
-            self._sweep_state = "DONE" if self.data.boot_sweep_completed else "PENDING_DAYLIGHT"
+            self._sweep_state = self._idle_sweep_state()
             self._walk_active = True
             self._walk_start_mono = time.monotonic()
             self._walk_operator_height_m = h_m
@@ -735,13 +771,13 @@ class SiteCalibrationManager:
         with self._lock:
             self._walk_active = False
             if self._sweep_state == "SWEEPING":
-                self._sweep_state = "DONE" if self.data.boot_sweep_completed else "PENDING_DAYLIGHT"
+                self._sweep_state = self._idle_sweep_state()
                 self._sweep_returning_home = False
         if state is not None:
             state.command_bus.request_halt()
             state.set_alert("SITE CALIBRATION CANCELED", duration=3.0)
 
-    def reset_calibration(self, trigger_sweep: bool = True):
+    def reset_calibration(self, trigger_sweep: bool = False):
         with self._lock:
             op_h = self.data.operator_height_m
             self.data = SiteCalibrationData(operator_height_m=op_h)
@@ -786,12 +822,19 @@ class SiteCalibrationManager:
         is_daylight = (not is_monochrome) and (lux >= 60.0) and (float(frame_lores.mean()) >= 45.0)
         if not is_daylight:
             if sw_state == "SWEEPING":
+                # Never queue a sweep for later: an unattended sweep could move the turret when nobody
+                # has verified the area is clear. The operator must re-trigger it in daylight.
+                # Return to home (0,0) so the turret is at a known position. Not request_halt(): a pending
+                # HALT would drop the setpoint, and the sweep only ever commands pan setpoints at tilt=0.
                 with self._lock:
-                    self._sweep_state = "PENDING_DAYLIGHT"
+                    self._sweep_state = self._idle_sweep_state()
                     self._sweep_returning_home = False
                     self._sweep_cmd_sent = False
-                state.set_alert("BOOT SWEEP DEFERRED: Waiting for daylight", duration=4.0)
-                log.info("[SITE-CAL] Boot sweep deferred until daylight (insufficient Lux/color).")
+                state.command_bus.request_trigger(0)
+                state.command_bus.clear_motion()
+                state.command_bus.request_setpoint(0, 0)
+                state.set_alert("BOOT SWEEP ABORTED: Not enough daylight. Returning to 0,0. Re-run manually in daylight.", duration=6.0)
+                log.warning("[SITE-CAL] Boot sweep aborted (insufficient Lux/color); returning to 0,0, not rescheduled.")
             return
 
         # 1. Check whether saved calibration matches the current physical site

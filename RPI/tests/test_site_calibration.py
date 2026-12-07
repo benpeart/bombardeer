@@ -312,8 +312,8 @@ def test_start_walk_test_levels_tilt_without_halt_dropping_setpoint(tmp_path):
     assert any(c["cmd"] == "SETPOINT" and c["pan"] == 220 and c["tilt"] == 0 for c in cmds)
 
 
-def test_boot_sweep_triggered_at_night_defers_instead_of_locking_motion(tmp_path):
-    """Clicking Boot Sweep at night must defer to PENDING_DAYLIGHT instead of locking is_motion_owned() all night."""
+def test_boot_sweep_triggered_at_night_aborts_without_queueing(tmp_path):
+    """Clicking Boot Sweep at night must abort (not queue for later) and release motion ownership."""
     cfg = load_config(env={})
     cfg.base_dir = str(tmp_path)
     state = SystemState(cfg)
@@ -325,5 +325,41 @@ def test_boot_sweep_triggered_at_night_defers_instead_of_locking_motion(tmp_path
 
     dark_img = _make_synthetic_scene(dark=True)
     cal.step_boot_sweep(dark_img, lux=2.0, is_monochrome=True, pan_cap=0, tilt_cap=0, hw_moving=False, state=state, mono_now=5.0, safe_for_sweep=True)
-    assert cal._sweep_state == "PENDING_DAYLIGHT"
+    assert cal._sweep_state == "IDLE"
     assert not cal.is_motion_owned()
+    cmds = state.command_bus.drain()
+    assert not any(c["cmd"] == "HALT" for c in cmds)
+    assert any(c["cmd"] == "SETPOINT" and c["pan"] == 0 and c["tilt"] == 0 for c in cmds)
+    # Later daylight must NOT start a sweep on its own
+    day_img = _make_synthetic_scene(dark=False)
+    cal.step_boot_sweep(day_img, lux=500.0, is_monochrome=False, pan_cap=0, tilt_cap=0, hw_moving=False, state=state, mono_now=60.0, safe_for_sweep=True)
+    assert cal._sweep_state == "IDLE"
+    assert not cal.is_motion_owned()
+
+
+def test_default_never_auto_sweeps_and_recovers_from_corrupt_primary(tmp_path):
+    """Power-loss regression: no automatic sweep on boot, and a truncated JSON falls back to the .bak copy."""
+    cfg = load_config(env={})
+    cfg.base_dir = str(tmp_path)
+    path = str(tmp_path / "site_calibration.json")
+
+    cal = SiteCalibrationManager(cfg, cal_path=path)
+    assert cal._sweep_state == "IDLE"  # fresh boot, no calibration: nothing scheduled
+
+    with cal._lock:
+        cal.data.metric_source = "WALK_TEST"
+        cal.data.camera_mount_height_m = 1.4
+        cal.data.ground_slope_mrad = 12.0
+        cal._save_unlocked()
+        cal.data.operator_height_m = 1.8
+        cal._save_unlocked()  # second save leaves first as .bak
+
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("")  # simulate zero-length file after power loss
+
+    cal2 = SiteCalibrationManager(cfg, cal_path=path)
+    assert cal2.data.metric_source == "WALK_TEST"
+    assert cal2.data.camera_mount_height_m == 1.4
+    assert cal2._sweep_state == "IDLE"
+    cal2.cancel_calibration()
+    assert cal2._sweep_state == "IDLE"

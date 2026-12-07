@@ -574,8 +574,8 @@ function triggerBootSweep() {
     postSiteCal({ action: "sweep" });
 }
 function resetSiteCalibration() {
-    if (!confirm("Reset saved site calibration and schedule a fresh daylight boot sweep?")) return;
-    postSiteCal({ action: "reset", trigger_sweep: true });
+    if (!confirm("Reset saved site calibration? (Boot Sweep and Walk Cal must then be re-run manually.)")) return;
+    postSiteCal({ action: "reset", trigger_sweep: false });
 }
 function toggleSiteDetails() {
     siteDetailsOpen = !siteDetailsOpen;

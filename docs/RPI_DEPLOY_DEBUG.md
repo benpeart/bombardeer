@@ -211,11 +211,11 @@ Gunicorn **must** run with `--workers 1` so only one process owns the camera, se
 
 Bombardeer is designed to be set down at any new physical location (for example on sawhorses at ~1.0 m height or an elevated mount) and booted **without editing `config.yaml`**. Hardware-fixed offsets (`camera_offset_x_mm`, `camera_offset_y_mm`, `focal_length_px`, `tilt_calibration_trim_mrad`) stay constant across deployments, while site-specific geometry (`yard_top_profile`, `roll_mrad`, `camera_mount_height_m`, `ground_slope_mrad`) is self-calibrated and persisted in `~/bombardeer/site_calibration.json`.
 
-### 6.1 Automatic Daylight Boot Sweep (Far Ground Edge, Roll & Relocation Check)
-* **On every boot at home `(0, 0)`:** Once daylight is present (`Lux >= 60`, color HDR mode), `SiteCalibrationManager` compares a lighting-invariant `16×9` scene fingerprint of the home view against `site_calibration.json`.
-  * **Same location (`corr >= 0.65`):** Skips the sweep completely—restarts do not move the turret.
-  * **New location (`corr < 0.65`) or first boot:** Automatically clears the old site's metric height/slope (`metric_source: "UNSET"`) and runs a **7-stop pan sweep** across `[-750, +750] mrad` at `tilt = 0` (~10 seconds total) when in safe standby (`OFF`/`ON`, serial connected, no target/recording).
-  * **Booted at night (or `Boot Sweep` clicked in the dark):** Defers cleanly to `PENDING_DAYLIGHT` without locking out turret motion, and runs automatically at first daylight.
+### 6.1 Manual Daylight Boot Sweep (Far Ground Edge & Roll)
+* **Never runs automatically.** Boot, reboot and power-loss recovery never move the turret or start a sweep. Click **`Boot Sweep`** in the Web Console (daylight, standby) to run it; **`Reset`** clears saved calibration without scheduling one. (Opt-in legacy behavior: construct `SiteCalibrationManager(..., auto_boot_sweep=True)`.)
+* A **7-stop pan sweep** runs across `[-750, +750] mrad` at `tilt = 0` (~10 seconds) in safe standby (`OFF`/`ON`, serial connected).
+  * **Clicked in the dark (or daylight lost mid-sweep):** The sweep aborts with a `BOOT SWEEP ABORTED` alert, returns the turret to `(0, 0)`, and is **not** queued. Re-run it manually in daylight once the area is confirmed clear.
+* **Persistence:** Sweep, walk-test, passive and landmark-pin results are saved to `site_calibration.json` and reloaded on every boot. Saves are power-loss safe (`fsync` of temp file and directory, atomic rename, previous good copy kept as `site_calibration.json.bak`); if the primary file is truncated/corrupt the `.bak` is loaded automatically.
 * **What the sweep calibrates:**
   * **Pan-indexed far ground edge (`yard_top_profile`):** Uses Lab color/luma ground-appearance segmentation (plus sky/texture cues) to lock onto the actual lawn-to-tree-base boundary at every pan angle, anchoring `tiling.py` horizon crops and the `ABOVE_HORIZON` bird veto.
   * **Camera roll (`roll_mrad`):** Measures horizon tilt from vertical edges (trunks/posts), compensates both horizon lines and ground-plane checks, and raises a HUD alert (`LEVEL MOUNT: Tilted X.X deg left/right`) if roll exceeds `2.5°` (`44 mrad`).
