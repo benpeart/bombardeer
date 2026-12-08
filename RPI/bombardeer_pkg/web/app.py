@@ -69,6 +69,7 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
         metric_optics, cur_yard_top_mrad, roll_mrad, use_ground_range = cal.get_ground_plane_params(
             cfg.optics, pan_mrad
         )
+        active_bal, active_tilt_trim = cal.get_ballistics_params(cfg.ballistics, cfg.optics)
         deer_ceil_mrad, far_head_mrad, near_head_mrad = compute_deer_head_ceiling_mrad(
             metric_optics, max_deer_height_m=DEFAULT_MAX_DEER_HEIGHT_M, far_ground_mrad=cur_yard_top_mrad
         )
@@ -122,6 +123,14 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
                 "max_engage_range_m": cfg.optics.max_engage_range_m,
                 "max_animal_height_m": cfg.wildlife.max_animal_height_m,
                 "roll_mrad": round(roll_mrad, 1),
+            },
+            "ballistics": {
+                "active_muzzle_velocity_m_s": round(active_bal.muzzle_velocity_m_s, 2),
+                "active_drag_k": round(active_bal.drag_k, 5),
+                "active_tilt_trim_mrad": round(active_tilt_trim, 1),
+                "fallback_muzzle_velocity_m_s": round(cfg.ballistics.muzzle_velocity_m_s, 2),
+                "fallback_drag_k": round(cfg.ballistics.drag_k, 5),
+                "fallback_tilt_trim_mrad": round(cfg.optics.tilt_calibration_trim_mrad, 1),
             },
             "thresholds": {
                 "walk_test_min_samples": cal.WALK_TEST_MIN_SAMPLES,
@@ -249,6 +258,47 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
             ok, msg = cal.start_walk_test(state, operator_height_m=h_m)
         elif action == "walk_finish":
             ok, msg = cal.finish_walk_test(state)
+        elif action == "ballistic_start":
+            if state.get_active_detector_type() != "WILDLIFE":
+                if state.is_hailo_ready():
+                    state.set_active_detector_type("WILDLIFE")
+                    state.clear_primary_target()
+                    state.target_filter.reset()
+                    log.info("[API] Auto-switched detector to WILDLIFE for ballistic impact calibration.")
+                else:
+                    return jsonify({
+                        "status": "error",
+                        "ok": False,
+                        "message": "Hailo-8 WILDLIFE detector is unavailable; cannot run Impact Calibration.",
+                    }), 409
+            h_m = data.get("operator_height_m")
+            if h_m is not None:
+                try:
+                    h_m = float(h_m)
+                except (TypeError, ValueError):
+                    return jsonify({"status": "error", "ok": False, "message": "Invalid operator_height_m"}), 400
+            angles = data.get("angles_mrad")
+            ok, msg = cal.start_ballistic_cal(state, operator_height_m=h_m, angles_mrad=angles)
+        elif action == "ballistic_fire":
+            rounds = data.get("rounds", 1)
+            try:
+                rounds = int(rounds)
+            except (TypeError, ValueError):
+                rounds = 1
+            ok, msg = cal.fire_ballistic_shot(state, rounds=rounds)
+        elif action == "ballistic_mark":
+            raw_rm = data.get("range_m")
+            actual_rm = None
+            if raw_rm is not None and str(raw_rm).strip() != "":
+                try:
+                    actual_rm = float(raw_rm)
+                except (TypeError, ValueError):
+                    return jsonify({"status": "error", "ok": False, "message": "Invalid range_m value"}), 400
+            ok, msg = cal.mark_ballistic_impact(state, actual_range_m=actual_rm)
+        elif action == "ballistic_skip":
+            ok, msg = cal.skip_ballistic_angle(state)
+        elif action == "ballistic_finish":
+            ok, msg = cal.finish_ballistic_cal(state)
         elif action == "sweep":
             cur_mode, _ = state.get_turret_mode()
             if cur_mode in ("ARMED", "CALIBRATE"):

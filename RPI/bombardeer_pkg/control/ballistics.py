@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -162,15 +162,189 @@ def compute_drag_ballistics(
     bal: BallisticsConfig,
 ) -> Tuple[float, float, float, float]:
     """
-    Computes (tof_sec, drop_mrad, lead_pan_mrad, lead_tilt_mrad) under exponential drag.
+    Computes (tof_sec, drop_mrad, lead_pan_mrad, lead_tilt_mrad) under quadratic air drag.
+
+    Uses the exact analytical drop integral for quadratic drag (matching a full 2D
+    numerical ODE to ~1 cm at 40 yards):
+        drop(R) = g * cos(tilt) / (4 * k^2 * v0^2) * (exp(2 * k * R) - 2 * k * R - 1)
+    and smoothly reduces to 0.5 * g * cos(tilt) * (R / v0)^2 as k -> 0.
     """
     if range_m <= 0.0:
         return 0.0, 0.0, 0.0, 0.0
-    tof_sec = (math.exp(bal.drag_k * range_m) - 1.0) / (bal.drag_k * bal.muzzle_velocity_m_s)
-    tilt_rad = current_tilt_mrad / 1000.0
-    drop_m = 0.5 * (bal.gravity_m_s2 * math.cos(tilt_rad)) * (tof_sec ** 2)
+    v0 = max(1.0, float(bal.muzzle_velocity_m_s))
+    k = max(0.0, float(bal.drag_k))
+    tilt_rad = float(current_tilt_mrad) / 1000.0
+    g_eff = float(bal.gravity_m_s2) * math.cos(tilt_rad)
+    if k < 1e-6:
+        tof_sec = range_m / v0
+        drop_m = 0.5 * g_eff * (tof_sec ** 2)
+    else:
+        kr = k * range_m
+        tof_sec = (math.exp(kr) - 1.0) / (k * v0)
+        kr2 = 2.0 * kr
+        drop_m = (g_eff / (4.0 * k * k * v0 * v0)) * (math.exp(kr2) - kr2 - 1.0)
     drop_mrad = (drop_m / range_m) * 1000.0
     return tof_sec, drop_mrad, tgt_v_pan * tof_sec, tgt_v_tilt * tof_sec
+
+
+def simulate_ground_impact_2d(
+    v0_m_s: float,
+    drag_k: float,
+    launch_tilt_rad: float,
+    camera_mount_height_m: float,
+    ground_slope_rad: float = 0.0,
+    gravity_m_s2: float = 9.81,
+    dt: float = 0.002,
+) -> Tuple[float, float, float]:
+    """
+    Simulates a 2D quadratic-drag projectile launched from (0, camera_mount_height_m)
+    at launch_tilt_rad (+ = UP) until it intersects the sloped ground plane
+    y_ground(x) = -x * tan(ground_slope_rad) (positive slope = downhill).
+
+    Returns (impact_x_m, impact_y_m, tof_sec).
+    """
+    x, y = 0.0, float(camera_mount_height_m)
+    vx = max(1.0, float(v0_m_s)) * math.cos(launch_tilt_rad)
+    vy = max(1.0, float(v0_m_s)) * math.sin(launch_tilt_rad)
+    k = max(0.0, float(drag_k))
+    g = float(gravity_m_s2)
+    tan_s = math.tan(float(ground_slope_rad))
+    t = 0.0
+    prev_x, prev_y, prev_t = x, y, t
+    max_steps = int(6.0 / max(1e-4, dt))
+    for _ in range(max_steps):
+        y_gnd = -x * tan_s
+        if t > 0.005 and y <= y_gnd:
+            prev_gnd = -prev_x * tan_s
+            d0 = prev_y - prev_gnd
+            d1 = y - y_gnd
+            alpha = d0 / max(1e-9, d0 - d1)
+            return (
+                prev_x + alpha * (x - prev_x),
+                prev_y + alpha * (y - prev_y),
+                prev_t + alpha * (t - prev_t),
+            )
+        prev_x, prev_y, prev_t = x, y, t
+        v = math.hypot(vx, vy)
+        vx += (-k * v * vx) * dt
+        vy += (-k * v * vy - g) * dt
+        x += vx * dt
+        y += vy * dt
+        t += dt
+    return x, y, t
+
+
+def fit_ballistics_2d(
+    shots,
+    camera_mount_height_m: float,
+    ground_slope_mrad: float,
+    default_drag_k: float = 0.022,
+    gravity_m_s2: float = 9.81,
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Fits (muzzle_velocity_m_s, drag_k, tilt_calibration_trim_mrad, rms_range_err_m)
+    from a list of (cmd_tilt_mrad, impact_slant_range_m) pairs using damped
+    Gauss-Newton (Levenberg-Marquardt) in pure NumPy.
+
+    Sign convention (matching motion_servo.py):
+        world_tilt = aim_base_tilt + drop_mrad + tilt_calibration_trim_mrad
+        => physical launch_tilt_mrad = cmd_tilt_mrad - tilt_calibration_trim_mrad
+
+    Requires >= 2 shots. With 2 shots, holds drag_k at default_drag_k (0.022 /m
+    for .68 cal paintballs) and solves (v0, tilt_trim). With >= 3 shots, fits
+    all three parameters jointly within physical bounds.
+    """
+    valid_shots = [
+        (float(t_mrad), float(r_m))
+        for t_mrad, r_m in shots
+        if math.isfinite(float(t_mrad)) and math.isfinite(float(r_m)) and 3.0 <= float(r_m) <= 120.0
+    ]
+    if len(valid_shots) < 2:
+        return None
+
+    h_cam = max(0.35, float(camera_mount_height_m))
+    slope_rad = float(ground_slope_mrad) / 1000.0
+    lb = np.array([35.0, 0.006, -120.0], dtype=np.float64)
+    ub = np.array([115.0, 0.040, +120.0], dtype=np.float64)
+
+    def _residuals(p: np.ndarray) -> np.ndarray:
+        v0, dk, trim = float(p[0]), float(p[1]), float(p[2])
+        res = np.zeros(len(valid_shots), dtype=np.float64)
+        for i, (cmd_t, r_obs) in enumerate(valid_shots):
+            launch_rad = (cmd_t - trim) / 1000.0
+            x_p, y_p, _ = simulate_ground_impact_2d(v0, dk, launch_rad, h_cam, slope_rad, gravity_m_s2=gravity_m_s2)
+            r_pred = math.hypot(x_p, y_p - h_cam)
+            res[i] = r_pred - r_obs
+        return res
+
+    # Multi-start grid over (v0, trim) for global convergence
+    best_p = np.array([75.0, float(np.clip(default_drag_k, lb[1], ub[1])), 0.0], dtype=np.float64)
+    best_cost = float("inf")
+    for v_init in (55.0, 75.0, 95.0):
+        for t_init in (-40.0, 0.0, 40.0):
+            p0 = np.array([v_init, best_p[1], t_init], dtype=np.float64)
+            c = float(np.sum(_residuals(p0) ** 2))
+            if c < best_cost:
+                best_cost = c
+                best_p = p0
+
+    fit_k = len(valid_shots) >= 3
+    cols = [0, 1, 2] if fit_k else [0, 2]
+    p = best_p.copy()
+    lam = 1e-2
+    eps = np.array([0.2, 0.0005, 0.2], dtype=np.float64)
+
+    for _ in range(30):
+        r = _residuals(p)
+        cost = float(np.dot(r, r))
+        J = np.zeros((len(valid_shots), len(cols)), dtype=np.float64)
+        for ci, idx in enumerate(cols):
+            dp = np.zeros(3, dtype=np.float64)
+            dp[idx] = eps[idx]
+            J[:, ci] = (_residuals(p + dp) - r) / eps[idx]
+        H = J.T @ J + lam * np.eye(len(cols))
+        g_vec = J.T @ r
+        try:
+            step_sub = -np.linalg.solve(H, g_vec)
+        except np.linalg.LinAlgError:
+            lam *= 10.0
+            continue
+        p_new = p.copy()
+        for ci, idx in enumerate(cols):
+            p_new[idx] = float(np.clip(p[idx] + step_sub[ci], lb[idx], ub[idx]))
+        r_new = _residuals(p_new)
+        cost_new = float(np.dot(r_new, r_new))
+        if cost_new < cost:
+            p = p_new
+            lam = max(1e-5, lam * 0.5)
+            if abs(cost - cost_new) < 1e-6:
+                break
+        else:
+            lam = min(1e4, lam * 5.0)
+
+    r_final = _residuals(p)
+    rms_m = float(math.sqrt(float(np.mean(r_final ** 2))))
+    return float(p[0]), float(p[1]), float(p[2]), rms_m
+
+
+def interpolate_pan_profile(profile: Optional[Mapping[str, float]], pan_mrad: float) -> Optional[float]:
+    """Linearly interpolates a pan-indexed treeline profile ({str(pan_mrad): yt_mrad}) at pan_mrad."""
+    if not profile:
+        return None
+    pts = sorted((float(k), float(v)) for k, v in profile.items())
+    if len(pts) == 1 or pan_mrad <= pts[0][0]:
+        return pts[0][1]
+    if pan_mrad >= pts[-1][0]:
+        return pts[-1][1]
+    for i in range(len(pts) - 1):
+        p0, v0 = pts[i]
+        p1, v1 = pts[i + 1]
+        if p0 <= pan_mrad <= p1:
+            if abs(p1 - p0) < 1e-6:
+                return v0
+            alpha = (pan_mrad - p0) / (p1 - p0)
+            return v0 + alpha * (v1 - v0)
+    return pts[-1][1]
 
 
 def evaluate_ground_plane(
@@ -183,6 +357,8 @@ def evaluate_ground_plane(
     roll_mrad: float = 0.0,
     yard_top_mrad: Optional[float] = None,
     use_ground_range: bool = True,
+    yard_top_profile: Optional[Mapping[str, float]] = None,
+    pan_at_cap: float = 0.0,
 ) -> Tuple[bool, Optional[str], float]:
     """
     Checks above-horizon/treeline feet veto, ground-plane physical height veto, and returns
@@ -206,8 +382,15 @@ def evaluate_ground_plane(
         else 0.0
     )
 
-    if yard_top_mrad is not None:
-        ceil_rad = (float(tilt_at_cap) + float(yard_top_mrad)) / 1000.0
+    eff_yard_top = yard_top_mrad
+    if yard_top_profile:
+        col_opt_pan = math.atan2(-(x_center - cam.optical_center[0]), optics.focal_length_px) * 1000.0
+        yt_col = interpolate_pan_profile(yard_top_profile, float(pan_at_cap) + col_opt_pan)
+        if yt_col is not None:
+            eff_yard_top = yt_col
+
+    if eff_yard_top is not None:
+        ceil_rad = (float(tilt_at_cap) + float(eff_yard_top)) / 1000.0
         y_ceiling = float(np.clip(
             cam.optical_center[1] + (optics.focal_length_px * math.tan(ceil_rad)) + roll_dy,
             0.0,
@@ -270,12 +453,15 @@ def compute_deer_head_ceiling_mrad(
     r_min = max(2.0, float(optics.min_valid_range_m))
     r_max = max(r_min + 1.0, float(optics.max_valid_range_m))
 
-    r_far = float(np.clip(optics.max_engage_range_m, r_min, r_max))
+    r_far_cap = float(np.clip(optics.max_engage_range_m, r_min, r_max))
+    r_far = r_far_cap
     if far_ground_mrad is not None:
         net_far_dep_mrad = float(far_ground_mrad) - s_mrad
-        if net_far_dep_mrad >= 15.0:
+        if net_far_dep_mrad > 1.0:
             r_est = h_cam / math.sin(min(1.2, net_far_dep_mrad / 1000.0))
-            r_far = float(np.clip(r_est, r_min, r_max))
+            r_far = float(np.clip(r_est, r_min, r_far_cap))
+        else:
+            r_far = r_far_cap
 
     dh = h_cam - h_deer
     near_head_mrad = s_mrad + math.atan2(dh, r_min) * 1000.0
@@ -313,11 +499,13 @@ def compute_target_elevation_ceiling_mrad(
 
     dep_head_mrad = s_mrad + math.atan2(h_cam - h_deer, r) * 1000.0
     if far_ground_mrad is not None:
-        r_far = float(np.clip(optics.max_engage_range_m, r_min, r_max))
+        r_far_cap = float(np.clip(optics.max_engage_range_m, r_min, r_max))
         net_far_dep_mrad = float(far_ground_mrad) - s_mrad
-        if net_far_dep_mrad >= 15.0:
+        if net_far_dep_mrad > 1.0:
             r_est = h_cam / math.sin(min(1.2, net_far_dep_mrad / 1000.0))
-            r_far = float(np.clip(r_est, r_min, r_max))
+            r_far = float(np.clip(r_est, r_min, r_far_cap))
+        else:
+            r_far = r_far_cap
         dep_from_edge = float(far_ground_mrad) - (math.atan2(h_deer, r_far) * 1000.0)
         dep_head_mrad = min(dep_head_mrad, dep_from_edge)
 

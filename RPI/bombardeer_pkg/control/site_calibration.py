@@ -24,7 +24,8 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from bombardeer_pkg.config import BombardeerConfig, CameraConfig, OpticsConfig
+from bombardeer_pkg.config import BallisticsConfig, BombardeerConfig, CameraConfig, OpticsConfig
+from bombardeer_pkg.control.ballistics import fit_ballistics_2d
 
 log = logging.getLogger("Bombardeer")
 
@@ -50,6 +51,14 @@ class SiteCalibrationData:
     walk_test_residual_mrad: float = 0.0
     passive_samples: int = 0
     landmark_pin: Optional[Dict[str, float]] = None
+    # Ballistic impact calibration (Shoot & Stand on Impact)
+    ballistics_source: str = "UNSET"  # "UNSET" | "IMPACT_CAL"
+    muzzle_velocity_m_s: Optional[float] = None
+    drag_k: Optional[float] = None
+    tilt_calibration_trim_mrad: Optional[float] = None
+    pan_offset_mrad: Optional[float] = None
+    ballistic_rms_m: float = 0.0
+    ballistic_shots: List[Dict[str, float]] = field(default_factory=list)
 
 
 def compute_scene_fingerprint(frame_bgr_or_rgb: np.ndarray) -> List[float]:
@@ -355,6 +364,11 @@ class SiteCalibrationManager:
     SITE_FINGERPRINT_MATCH_CORR = 0.65
     ROLL_WARN_MRAD = 44.0  # ~2.5 deg
     WALK_TEST_BOX_PAD_PX = 1.0  # Compensates slight YOLOv9 top/bottom PERSON box padding
+    BALLISTIC_DEFAULT_ANGLES_MRAD = (-80, -35, 15, 60)
+    BALLISTIC_RANGE_CLEAR_SEC = 2.0
+    BALLISTIC_IMPACT_WINDOW_MAX = 12
+    BALLISTIC_IMPACT_MAX_AGE_SEC = 3.0
+    BALLISTIC_MIN_SHOTS = 2
 
     def __init__(self, cfg: BombardeerConfig, cal_path: Optional[str] = None, auto_boot_sweep: bool = False):
         self.cfg = cfg
@@ -386,6 +400,25 @@ class SiteCalibrationManager:
         self._passive_inv_z: List[float] = []
         self._passive_tan_dep: List[float] = []
         self._passive_last_sample_mono = 0.0
+
+        # Interactive Shoot & Stand Ballistic + Site Calibration state
+        self._bal_active = False
+        self._bal_state = "IDLE"  # IDLE | AIMING | READY_TO_FIRE | FIRING | WALK_TO_IMPACT
+        self._bal_pan_mrad = 0
+        self._bal_angles: List[int] = list(self.BALLISTIC_DEFAULT_ANGLES_MRAD)
+        self._bal_idx = 0
+        self._bal_operator_height_m = DEFAULT_OPERATOR_HEIGHT_M
+        self._bal_cmd_mono = 0.0
+        self._bal_fire_until_mono = 0.0
+        self._bal_last_veto_mono = -1e9
+        self._bal_fired_tilt_mrad = 0.0
+        self._bal_shots: List[Dict[str, float]] = []
+        self._bal_walk_inv_z: List[float] = []
+        self._bal_walk_tan_dep: List[float] = []
+        self._bal_last_walk_mono = 0.0
+        # Recent standing-person samples for impact marking:
+        # (capture_mono, x_feet, y_feet, inv_z, tan_dep, lateral_mrad)
+        self._bal_impact_window: List[Tuple[float, float, float, float, float, float]] = []
 
         self._load()
         if self.auto_boot_sweep:
@@ -430,6 +463,23 @@ class SiteCalibrationManager:
             raw_pin = raw.get("landmark_pin")
             if isinstance(raw_pin, dict) and "range_m" in raw_pin and "tan_dep" in raw_pin:
                 d.landmark_pin = {str(k): float(v) for k, v in raw_pin.items()}
+            d.ballistics_source = str(raw.get("ballistics_source", "UNSET"))
+            v0_val = raw.get("muzzle_velocity_m_s")
+            dk_val = raw.get("drag_k")
+            tt_val = raw.get("tilt_calibration_trim_mrad")
+            po_val = raw.get("pan_offset_mrad")
+            d.muzzle_velocity_m_s = float(v0_val) if v0_val is not None else None
+            d.drag_k = float(dk_val) if dk_val is not None else None
+            d.tilt_calibration_trim_mrad = float(tt_val) if tt_val is not None else None
+            d.pan_offset_mrad = float(po_val) if po_val is not None else None
+            d.ballistic_rms_m = float(raw.get("ballistic_rms_m", 0.0))
+            raw_shots = raw.get("ballistic_shots", [])
+            if isinstance(raw_shots, list):
+                d.ballistic_shots = [
+                    {str(k): float(v) for k, v in item.items()}
+                    for item in raw_shots
+                    if isinstance(item, dict)
+                ]
             self.data = d
             log.info(
                 f"[SITE-CAL] Loaded {path} | Sweep:{d.boot_sweep_completed} "
@@ -479,16 +529,30 @@ class SiteCalibrationManager:
     # --- Motion Ownership & Status ---
 
     def is_motion_owned(self) -> bool:
-        """True while boot sweep or walk-test owns turret motion (MotionServo must yield & stay safe)."""
+        """True while boot sweep, walk-test, or ballistic impact cal owns turret motion."""
         with self._lock:
-            return self._walk_active or (self._sweep_state == "SWEEPING")
+            return self._walk_active or self._bal_active or (self._sweep_state == "SWEEPING")
 
     def is_walk_test_active(self) -> bool:
         with self._lock:
             return self._walk_active
 
+    def is_ballistic_cal_active(self) -> bool:
+        with self._lock:
+            return self._bal_active
+
     def get_hud_banner(self) -> Optional[str]:
         with self._lock:
+            if self._bal_active:
+                step_num = min(self._bal_idx + 1, len(self._bal_angles))
+                cur_ang = self._bal_angles[min(self._bal_idx, len(self._bal_angles) - 1)] if self._bal_angles else 0
+                if self._bal_state == "WALK_TO_IMPACT":
+                    return f"IMPACT CAL ({step_num}/{len(self._bal_angles)}): DISARMED - Walk to impact & tap MARK IMPACT"
+                if self._bal_state == "READY_TO_FIRE":
+                    clear = (time.monotonic() - self._bal_last_veto_mono) >= self.BALLISTIC_RANGE_CLEAR_SEC
+                    tag = "RANGE CLEAR - Ready to Fire" if clear else "LOCKED - Person/Vehicle in View"
+                    return f"IMPACT CAL ({step_num}/{len(self._bal_angles)}, {cur_ang:+d}mrad): {tag}"
+                return f"IMPACT CAL ({step_num}/{len(self._bal_angles)}): {self._bal_state}"
             if self._walk_active:
                 depths = [1.0 / u for u in self._walk_inv_z if u > 0.01]
                 span = (max(depths) - min(depths)) if len(depths) >= 2 else 0.0
@@ -530,9 +594,80 @@ class SiteCalibrationManager:
                 "walk_test_residual_mrad": round(self.data.walk_test_residual_mrad, 2),
                 "passive_samples": len(self._passive_inv_z) if self.data.metric_source == "UNSET" else self.data.passive_samples,
                 "landmark_pin": dict(self.data.landmark_pin) if self.data.landmark_pin else None,
+                "ballistics_source": self.data.ballistics_source,
+                "muzzle_velocity_m_s": round(self.data.muzzle_velocity_m_s, 2) if self.data.muzzle_velocity_m_s is not None else None,
+                "drag_k": round(self.data.drag_k, 5) if self.data.drag_k is not None else None,
+                "tilt_calibration_trim_mrad": round(self.data.tilt_calibration_trim_mrad, 1) if self.data.tilt_calibration_trim_mrad is not None else None,
+                "pan_offset_mrad": round(self.data.pan_offset_mrad, 1) if self.data.pan_offset_mrad is not None else None,
+                "ballistic_rms_m": round(self.data.ballistic_rms_m, 2),
+                "ballistic_shots_saved": len(self.data.ballistic_shots),
+                "ballistic_cal": self._get_ballistic_status_unlocked(),
             }
 
+    def _get_ballistic_status_unlocked(self) -> dict:
+        now = time.monotonic()
+        recent = [s for s in self._bal_impact_window if (now - s[0]) <= self.BALLISTIC_IMPACT_MAX_AGE_SEC]
+        live_range_m = None
+        if recent:
+            med_u = float(np.median([s[3] for s in recent]))
+            if med_u > 0.005:
+                live_range_m = round(1.0 / med_u, 2)
+        w_depths = [1.0 / u for u in self._bal_walk_inv_z if u > 0.01]
+        w_span = round((max(w_depths) - min(w_depths)) if len(w_depths) >= 2 else 0.0, 2)
+        cur_angle = (
+            self._bal_angles[self._bal_idx]
+            if (self._bal_active and self._bal_idx < len(self._bal_angles))
+            else None
+        )
+        return {
+            "active": self._bal_active,
+            "state": self._bal_state,
+            "step_index": self._bal_idx,
+            "total_steps": len(self._bal_angles),
+            "angles_mrad": list(self._bal_angles),
+            "current_angle_mrad": cur_angle,
+            "pan_mrad": self._bal_pan_mrad,
+            "range_clear": (now - self._bal_last_veto_mono) >= self.BALLISTIC_RANGE_CLEAR_SEC,
+            "standing_samples_ready": len(recent),
+            "live_person_range_m": live_range_m,
+            "walk_samples": len(self._bal_walk_inv_z),
+            "walk_depth_span_m": w_span,
+            "shots": [dict(s) for s in self._bal_shots],
+            "can_finish": len(self._bal_shots) >= self.BALLISTIC_MIN_SHOTS,
+        }
+
+    def get_ballistics_params(
+        self, base_bal: BallisticsConfig, base_optics: OpticsConfig
+    ) -> Tuple[BallisticsConfig, float]:
+        """
+        Returns (active_ballistics_config, active_tilt_calibration_trim_mrad),
+        applying calibrated ballistic parameters immediately once locked.
+        """
+        with self._lock:
+            if (
+                self.data.ballistics_source == "IMPACT_CAL"
+                and self.data.muzzle_velocity_m_s is not None
+                and self.data.drag_k is not None
+            ):
+                active_bal = replace(
+                    base_bal,
+                    muzzle_velocity_m_s=float(self.data.muzzle_velocity_m_s),
+                    drag_k=float(self.data.drag_k),
+                )
+                trim = (
+                    float(self.data.tilt_calibration_trim_mrad)
+                    if self.data.tilt_calibration_trim_mrad is not None
+                    else float(base_optics.tilt_calibration_trim_mrad)
+                )
+                return active_bal, trim
+            return base_bal, float(base_optics.tilt_calibration_trim_mrad)
+
     # --- Optics & Ground-Plane Projections for Runtime Consumers ---
+
+    def get_yard_top_profile_copy(self) -> Dict[str, float]:
+        """Returns a thread-safe snapshot of the pan-indexed far ground edge profile."""
+        with self._lock:
+            return dict(self.data.yard_top_profile)
 
     def get_tiling_optics(self, base_optics: OpticsConfig, pan_mrad: float) -> OpticsConfig:
         """
@@ -767,21 +902,530 @@ class SiteCalibrationManager:
             state.set_alert("LANDMARK PIN CLEARED", duration=3.0)
         return True, msg
 
+    # --- Interactive Shoot & Stand Ballistic + Site Calibration ---
+
+    def start_ballistic_cal(
+        self,
+        state,
+        operator_height_m: Optional[float] = None,
+        angles_mrad: Optional[List[int]] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Starts the Shoot & Stand on Impact calibration workflow, solving site height,
+        ground slope, muzzle velocity, drag_k, and tilt_calibration_trim_mrad in one pass.
+        """
+        h_m = float(operator_height_m) if operator_height_m is not None else self.data.operator_height_m
+        if not (1.20 <= h_m <= 2.30):
+            return False, "Operator height must be between 1.20m and 2.30m."
+        if not state.is_serial_connected():
+            return False, "ESP32 is disconnected; connect turret before starting Impact Calibration."
+
+        if angles_mrad:
+            clean_angles = [
+                max(self.cfg.control.tilt_min_mrad, min(self.cfg.control.tilt_max_mrad, int(round(a))))
+                for a in angles_mrad
+            ]
+        else:
+            clean_angles = list(self.BALLISTIC_DEFAULT_ANGLES_MRAD)
+        if len(clean_angles) < self.BALLISTIC_MIN_SHOTS:
+            return False, f"Need at least {self.BALLISTIC_MIN_SHOTS} elevation angles."
+
+        # Safety first: disarm turret, force trigger OFF, clear motion
+        state.set_turret_mode("OFF")
+        state.clear_primary_target()
+        state.target_filter.reset()
+        state.command_bus.request_trigger(0)
+        state.command_bus.clear_motion()
+
+        cur_pan, _, _, _ = state.get_instantaneous_telemetry()
+        first_tilt = clean_angles[0]
+        now = time.monotonic()
+
+        with self._lock:
+            self._walk_active = False
+            self._sweep_state = self._idle_sweep_state()
+            self._bal_active = True
+            self._bal_state = "AIMING"
+            self._bal_pan_mrad = int(cur_pan)
+            self._bal_angles = clean_angles
+            self._bal_idx = 0
+            self._bal_operator_height_m = h_m
+            self._bal_cmd_mono = now
+            self._bal_fire_until_mono = 0.0
+            self._bal_last_veto_mono = now  # Require 2s clear view before first shot
+            self._bal_fired_tilt_mrad = float(first_tilt)
+            self._bal_shots = []
+            self._bal_walk_inv_z = []
+            self._bal_walk_tan_dep = []
+            self._bal_last_walk_mono = 0.0
+            self._bal_impact_window = []
+            self.data.operator_height_m = h_m
+
+        state.command_bus.request_setpoint(int(cur_pan), int(first_tilt))
+        state.set_alert(f"IMPACT CAL STARTED ({len(clean_angles)} angles): Clear range before firing", duration=5.0)
+        log.info(f"[BALLISTIC-CAL] Started at pan={cur_pan:+d} mrad, angles={clean_angles}, op_h={h_m:.3f}m")
+        return True, f"Impact Calibration started ({len(clean_angles)} elevation stops). Ensure range is clear, then tap Fire Shot."
+
+    def fire_ballistic_shot(self, state, rounds: int = 1) -> Tuple[bool, str]:
+        """Fires 1-3 test rounds at the current calibration angle if range is verified clear."""
+        n_rounds = max(1, min(3, int(rounds)))
+        now = time.monotonic()
+        if not state.is_serial_connected():
+            return False, "ESP32 disconnected."
+
+        with self._lock:
+            if not self._bal_active:
+                return False, "Impact calibration is not active."
+            if self._bal_state != "READY_TO_FIRE":
+                return False, f"Turret is not ready to fire (state: {self._bal_state})."
+            if (now - self._bal_last_veto_mono) < self.BALLISTIC_RANGE_CLEAR_SEC:
+                return False, "RANGE NOT CLEAR: Person or vehicle detected within the last 2 seconds."
+            cur_pan, cur_tilt, hw_moving, _ = state.get_instantaneous_telemetry()
+            if hw_moving:
+                return False, "Wait for turret to finish moving before firing."
+            self._bal_fired_tilt_mrad = float(cur_tilt)
+            # ESP32 fires at 4.0 BPS (60ms on + 190ms cooldown = 250ms cycle)
+            pulse_len = {1: 0.080, 2: 0.300, 3: 0.550}[n_rounds]
+            self._bal_state = "FIRING"
+            self._bal_fire_until_mono = now + pulse_len + 0.30
+            self._bal_impact_window = []
+
+        state.command_bus.request_trigger(1, pulse_len=pulse_len, timestamp_mono=now)
+        log.warning(
+            f"[BALLISTIC-CAL] Firing {n_rounds} round(s) at tilt={cur_tilt:+d} mrad (pan={cur_pan:+d} mrad)."
+        )
+        return True, f"Fired {n_rounds} round(s) at {cur_tilt:+d} mrad. Disarming — walk to impact site."
+
+    def mark_ballistic_impact(self, state, actual_range_m: Optional[float] = None) -> Tuple[bool, str]:
+        """
+        Locks the impact site for the last fired shot.
+        - If actual_range_m is provided (e.g. from a laser rangefinder at the impact
+          site), it is used as ground-truth slant range for both the 2D ballistic fit
+          and the site ground-plane / landmark-pin anchor.
+        - Otherwise, requires >= 2 recent standing-person detections to estimate range
+          and feet depression automatically.
+        """
+        meas_r: Optional[float] = None
+        if actual_range_m is not None:
+            meas_r = float(actual_range_m)
+            if not (3.0 <= meas_r <= 150.0):
+                return False, "Measured range must be between 3 m (10 ft) and 150 m (164 yd)."
+
+        now = time.monotonic()
+        with self._lock:
+            if not self._bal_active or self._bal_state != "WALK_TO_IMPACT":
+                return False, "Not waiting for an impact mark."
+            recent = [s for s in self._bal_impact_window if (now - s[0]) <= self.BALLISTIC_IMPACT_MAX_AGE_SEC]
+            if meas_r is None and len(recent) < 2:
+                return False, "Stand upright in view on the impact site for 1–2 seconds, or enter a measured range."
+
+            shot_rec: Dict[str, float] = {
+                "cmd_tilt_mrad": round(float(self._bal_fired_tilt_mrad), 1),
+                "samples": float(len(recent)),
+            }
+            if recent:
+                med_x = float(np.median([s[1] for s in recent]))
+                med_y = float(np.median([s[2] for s in recent]))
+                med_inv_z = float(np.median([s[3] for s in recent]))
+                med_tan_dep = float(np.median([s[4] for s in recent]))
+                med_lat_mrad = float(np.median([s[5] for s in recent]))
+                stadia_r = 1.0 / max(1e-3, med_inv_z)
+                shot_rec.update({
+                    "x_feet_720": round(med_x, 1),
+                    "y_feet_720": round(med_y, 1),
+                    "inv_z": round(med_inv_z, 6),
+                    "stadia_range_m": round(stadia_r, 2),
+                    "tan_dep": round(med_tan_dep, 6),
+                    "lateral_mrad": round(med_lat_mrad, 1),
+                    "has_feet_obs": 1.0,
+                })
+            else:
+                stadia_r = float(meas_r)
+                shot_rec.update({
+                    "stadia_range_m": round(stadia_r, 2),
+                    "lateral_mrad": 0.0,
+                    "has_feet_obs": 0.0,
+                })
+
+            if meas_r is not None:
+                shot_rec["measured_range_m"] = round(meas_r, 2)
+                disp_r = meas_r
+                r_tag = "measured"
+            else:
+                disp_r = stadia_r
+                r_tag = "auto"
+            self._bal_shots.append(shot_rec)
+            self._bal_idx += 1
+            self._bal_impact_window = []
+            done_all = self._bal_idx >= len(self._bal_angles)
+            next_tilt = self._bal_angles[self._bal_idx] if not done_all else 0
+            pan_mrad = self._bal_pan_mrad
+            if not done_all:
+                self._bal_state = "AIMING"
+                self._bal_cmd_mono = now
+                self._bal_last_veto_mono = now  # Keep locked until operator walks back clear
+
+        if done_all:
+            return self.finish_ballistic_cal(state)
+
+        state.command_bus.request_trigger(0)
+        state.command_bus.request_setpoint(pan_mrad, next_tilt)
+        msg = (
+            f"Impact #{len(self._bal_shots)} marked ({disp_r / 0.9144:.1f} yd / {disp_r:.1f} m, {r_tag}). "
+            f"Walk back clear of yard for next stop ({next_tilt:+d} mrad)."
+        )
+        log.info(f"[BALLISTIC-CAL] {msg}")
+        state.set_alert(msg, duration=4.5)
+        return True, msg
+
+    def skip_ballistic_angle(self, state) -> Tuple[bool, str]:
+        """Skips the current elevation angle and advances to the next stop (or solves if done)."""
+        now = time.monotonic()
+        with self._lock:
+            if not self._bal_active:
+                return False, "Impact calibration is not active."
+            self._bal_idx += 1
+            self._bal_impact_window = []
+            done_all = self._bal_idx >= len(self._bal_angles)
+            next_tilt = self._bal_angles[self._bal_idx] if not done_all else 0
+            pan_mrad = self._bal_pan_mrad
+            if not done_all:
+                self._bal_state = "AIMING"
+                self._bal_cmd_mono = now
+                self._bal_last_veto_mono = now
+
+        state.command_bus.request_trigger(0)
+        if done_all:
+            return self.finish_ballistic_cal(state)
+        state.command_bus.request_setpoint(pan_mrad, next_tilt)
+        return True, f"Skipped to next elevation stop ({next_tilt:+d} mrad)."
+
+    def finish_ballistic_cal(self, state=None) -> Tuple[bool, str]:
+        """Solves site height + ground slope (from walk samples) and 2D drag ballistics (from impacts)."""
+        with self._lock:
+            if not self._bal_active:
+                return False, "Impact calibration is not active."
+            self._bal_active = False
+            self._bal_state = "IDLE"
+            shots = list(self._bal_shots)
+            walk_inv_z = list(self._bal_walk_inv_z)
+            walk_tan_dep = list(self._bal_walk_tan_dep)
+            pin = dict(self.data.landmark_pin) if self.data.landmark_pin else None
+            pan_home = self._bal_pan_mrad
+
+        if state is not None:
+            state.command_bus.request_trigger(0)
+            state.command_bus.request_setpoint(pan_home, 0)
+
+        if len(shots) < self.BALLISTIC_MIN_SHOTS:
+            msg = f"Impact calibration needs at least {self.BALLISTIC_MIN_SHOTS} marked impacts (got {len(shots)})."
+            log.warning(f"[BALLISTIC-CAL] {msg}")
+            if state is not None:
+                state.set_alert(msg, duration=4.5)
+            return False, msg
+
+        # Step 1: Solve/refresh site height & ground slope from walking samples + impact points.
+        # Any impact with an operator-entered measured_range_m gets exact 1/R and 4.0x anchor weight.
+        inv_z_fit: List[float] = list(walk_inv_z)
+        tan_dep_fit: List[float] = list(walk_tan_dep)
+        weights_fit: List[float] = [
+            max(0.75, min(2.2, math.sqrt((1.0 / max(1e-3, u)) / 10.0)))
+            for u in walk_inv_z
+        ]
+
+        meas_inv_z: List[float] = []
+        meas_tan_dep: List[float] = []
+        farthest_meas_shot: Optional[Dict[str, float]] = None
+
+        for s in shots:
+            if s.get("has_feet_obs", 1.0) < 0.5 or "tan_dep" not in s:
+                continue
+            t_dep = float(s["tan_dep"])
+            if "measured_range_m" in s and float(s["measured_range_m"]) >= 3.0:
+                rm = float(s["measured_range_m"])
+                u_m = 1.0 / rm
+                inv_z_fit.append(u_m)
+                tan_dep_fit.append(t_dep)
+                weights_fit.append(4.0)
+                meas_inv_z.append(u_m)
+                meas_tan_dep.append(t_dep)
+                if rm >= 5.0 and (farthest_meas_shot is None or rm > float(farthest_meas_shot["measured_range_m"])):
+                    farthest_meas_shot = s
+            elif "inv_z" in s:
+                u_s = float(s["inv_z"])
+                inv_z_fit.append(u_s)
+                tan_dep_fit.append(t_dep)
+                weights_fit.append(max(0.75, min(2.2, math.sqrt((1.0 / max(1e-3, u_s)) / 10.0))))
+
+        if pin and pin.get("range_m", 0.0) >= 5.0:
+            inv_z_fit.append(1.0 / float(pin["range_m"]))
+            tan_dep_fit.append(float(pin["tan_dep"]))
+            weights_fit.append(4.0)
+
+        site_fit = fit_ground_plane_huber(
+            inv_z_fit,
+            tan_dep_fit,
+            min_samples=self.WALK_TEST_MIN_SAMPLES,
+            min_depth_span_m=self.WALK_TEST_MIN_DEPTH_SPAN_M,
+            sample_weights=weights_fit,
+        )
+        # Fallback when operator entered >= 2 ground-truth measured ranges with feet visible
+        # (even if few walking frames were captured along the way)
+        if site_fit is None and len(meas_inv_z) >= 2:
+            site_fit = fit_ground_plane_huber(
+                meas_inv_z,
+                meas_tan_dep,
+                min_samples=2,
+                min_depth_span_m=self.WALK_TEST_MIN_DEPTH_SPAN_M,
+                weight_by_depth=False,
+            )
+
+        with self._lock:
+            if site_fit is not None:
+                h_cam, slope_mrad, site_rms = site_fit
+                self.data.camera_mount_height_m = h_cam
+                self.data.ground_slope_mrad = slope_mrad
+                self.data.metric_source = "WALK_TEST"
+                self.data.walk_test_samples = len(inv_z_fit)
+                self.data.walk_test_residual_mrad = site_rms
+            else:
+                h_cam = (
+                    float(self.data.camera_mount_height_m)
+                    if self.data.camera_mount_height_m is not None
+                    else float(self.cfg.optics.camera_mount_height_m)
+                )
+                slope_mrad = (
+                    float(self.data.ground_slope_mrad)
+                    if self.data.ground_slope_mrad is not None
+                    else float(self.cfg.optics.ground_slope_mrad)
+                )
+                # If only a single measured impact was provided with no full walk fit, still lock slope
+                if farthest_meas_shot is not None:
+                    rm_single = float(farthest_meas_shot["measured_range_m"])
+                    slope_try = math.atan(float(farthest_meas_shot["tan_dep"]) - (h_cam / rm_single)) * 1000.0
+                    if abs(slope_try) <= 250.0:
+                        slope_mrad = slope_try
+                        self.data.ground_slope_mrad = slope_mrad
+                        if self.data.camera_mount_height_m is None:
+                            self.data.camera_mount_height_m = h_cam
+                        if self.data.metric_source == "UNSET":
+                            self.data.metric_source = "LANDMARK_PIN"
+
+            # Auto-populate landmark_pin from the farthest measured impact (covers Pin Range automatically)
+            if farthest_meas_shot is not None:
+                self.data.landmark_pin = {
+                    "x_720": round(float(farthest_meas_shot.get("x_feet_720", self.cfg.camera.optical_center[0])), 1),
+                    "y_720": round(float(farthest_meas_shot.get("y_feet_720", self.cfg.camera.optical_center[1])), 1),
+                    "pan_mrad": round(float(pan_home), 1),
+                    "tilt_mrad": 0.0,
+                    "range_m": round(float(farthest_meas_shot["measured_range_m"]), 2),
+                    "tan_dep": round(float(farthest_meas_shot["tan_dep"]), 6),
+                }
+
+        # Step 2: Resolve slant range for each impact shot (measured ground-truth wins over fusion)
+        fit_pairs: List[Tuple[float, float]] = []
+        enriched_shots: List[Dict[str, float]] = []
+        for s in shots:
+            if "measured_range_m" in s and float(s["measured_range_m"]) >= 3.0:
+                r_use = float(s["measured_range_m"])
+            else:
+                stadia_r = float(s["stadia_range_m"])
+                if s.get("has_feet_obs", 1.0) >= 0.5 and "tan_dep" in s:
+                    dep_rad = math.atan(float(s["tan_dep"]))
+                    net_dep_rad = dep_rad - (slope_mrad / 1000.0)
+                    if net_dep_rad >= 0.025:
+                        r_gnd = h_cam / math.sin(net_dep_rad)
+                        rel_sigma_gnd = 0.015 / net_dep_rad
+                        rel_sigma_stadia = 0.18
+                        vg = rel_sigma_gnd * rel_sigma_gnd
+                        vs = rel_sigma_stadia * rel_sigma_stadia
+                        w_gnd = vs / (vg + vs)
+                        r_use = (w_gnd * r_gnd) + ((1.0 - w_gnd) * stadia_r)
+                    else:
+                        r_use = stadia_r
+                else:
+                    r_use = stadia_r
+            r_use = float(np.clip(r_use, 3.0, 120.0))
+            fit_pairs.append((float(s["cmd_tilt_mrad"]), r_use))
+            rec = dict(s)
+            rec["fused_range_m"] = round(r_use, 2)
+            enriched_shots.append(rec)
+
+        # Step 3: Solve 2D quadratic-drag ballistics
+        bal_fit = fit_ballistics_2d(
+            fit_pairs,
+            camera_mount_height_m=h_cam,
+            ground_slope_mrad=slope_mrad,
+            gravity_m_s2=self.cfg.ballistics.gravity_m_s2,
+        )
+        if bal_fit is None:
+            msg = "Ballistic solver failed to converge; check marked impact positions."
+            log.warning(f"[BALLISTIC-CAL] {msg}")
+            if state is not None:
+                state.set_alert(msg, duration=5.0)
+            return False, msg
+
+        v0_fit, dk_fit, trim_fit, rms_m = bal_fit
+        pan_off = float(np.median([s["lateral_mrad"] for s in shots]))
+
+        with self._lock:
+            self.data.ballistics_source = "IMPACT_CAL"
+            self.data.muzzle_velocity_m_s = v0_fit
+            self.data.drag_k = dk_fit
+            self.data.tilt_calibration_trim_mrad = trim_fit
+            self.data.pan_offset_mrad = pan_off
+            self.data.ballistic_rms_m = rms_m
+            self.data.ballistic_shots = enriched_shots
+            self._save_unlocked()
+
+        site_tag = f"H={h_cam:.2f}m Slope={slope_mrad:+.1f}mrad"
+        msg = (
+            f"BALLISTICS LOCKED: v0={v0_fit:.1f}m/s ({v0_fit * 3.28084:.0f}fps) | "
+            f"k={dk_fit:.4f} | Trim={trim_fit:+.1f}mrad | RMS={rms_m:.2f}m | {site_tag}"
+        )
+        log.info(f"[BALLISTIC-CAL] {msg}")
+        if state is not None:
+            state.set_alert(msg, duration=7.0)
+        return True, msg
+
+    def step_ballistic_cal(
+        self,
+        pan_cap: int,
+        tilt_cap: int,
+        hw_moving: bool,
+        state,
+        mono_now: float,
+    ):
+        """Advances the Shoot & Stand ballistic calibration state machine on Core 0."""
+        with self._lock:
+            if not self._bal_active:
+                return
+            b_state = self._bal_state
+            target_tilt = self._bal_angles[self._bal_idx] if self._bal_idx < len(self._bal_angles) else 0
+            pan_mrad = self._bal_pan_mrad
+            fire_until = self._bal_fire_until_mono
+            cmd_mono = self._bal_cmd_mono
+
+        if not state.is_serial_connected():
+            self.cancel_calibration(state)
+            return
+
+        if b_state == "AIMING":
+            at_angle = (abs(tilt_cap - target_tilt) <= 8) and (not hw_moving)
+            if at_angle or ((mono_now - cmd_mono) > 4.0 and not hw_moving):
+                with self._lock:
+                    if self._bal_active and self._bal_state == "AIMING":
+                        self._bal_state = "READY_TO_FIRE"
+        elif b_state == "FIRING":
+            if mono_now >= fire_until:
+                # Hard disarm immediately after shot pulse and level to tilt=0 for clear yard view
+                state.command_bus.request_trigger(0)
+                state.command_bus.request_setpoint(pan_mrad, 0)
+                with self._lock:
+                    if self._bal_active and self._bal_state == "FIRING":
+                        self._bal_state = "WALK_TO_IMPACT"
+                        self._bal_impact_window = []
+
+    def ingest_ballistic_detections(
+        self,
+        veto_boxes: List[dict],
+        tilt_at_cap: float,
+        eff_capture_mono: float,
+    ):
+        """
+        Tracks range-clear safety (any person/vehicle blocks firing for 2s) and
+        accumulates standing-person samples for both site ground-plane fitting and
+        live impact marking.
+        """
+        with self._lock:
+            if not self._bal_active:
+                return
+            op_h = self._bal_operator_height_m
+            roll_mrad = self.data.roll_mrad
+            b_state = self._bal_state
+            last_walk_ts = self._bal_last_walk_mono
+
+        now = time.monotonic()
+        if veto_boxes:
+            with self._lock:
+                self._bal_last_veto_mono = now
+
+        if b_state != "WALK_TO_IMPACT":
+            return
+
+        cam, optics = self.cfg.camera, self.cfg.optics
+        standing_persons = []
+        for v in veto_boxes:
+            if str(v.get("class", "")).upper() != "PERSON" or float(v.get("score", 0.0)) < 0.45:
+                continue
+            bx1, by1, bx2, by2 = v["box"]
+            bw = float(bx2 - bx1)
+            bh = float(by2 - by1)
+            if by1 < 10 or by2 > (cam.frame_height - 10):
+                continue
+            if bh < 16.0 or bw < 6.0 or (bh / bw) < 1.30:
+                continue
+            standing_persons.append((bx1, by1, bx2, by2))
+
+        if len(standing_persons) != 1:
+            return
+
+        bx1, by1, bx2, by2 = standing_persons[0]
+        bh_raw = float(by2 - by1)
+        pad_px = min(self.WALK_TEST_BOX_PAD_PX, 0.04 * bh_raw)
+        by1_eff = float(by1) + pad_px
+        by2_eff = float(by2) - pad_px
+
+        xc = 0.5 * float(bx1 + bx2)
+        roll_dy = (xc - cam.optical_center[0]) * math.tan(roll_mrad / 1000.0) if abs(roll_mrad) > 1e-4 else 0.0
+        alpha = float(tilt_at_cap) / 1000.0
+        dep_f = math.atan2((by2_eff - roll_dy) - cam.optical_center[1], optics.focal_length_px) - alpha
+        dep_h = math.atan2((by1_eff - roll_dy) - cam.optical_center[1], optics.focal_length_px) - alpha
+
+        inv_z = (math.tan(dep_f) - math.tan(dep_h)) / op_h
+        if not (0.014 <= inv_z <= 0.35):  # ~2.8m to 70m
+            return
+
+        # Lateral offset relative to bore centerline (parallax-compensated)
+        r_est = 1.0 / inv_z
+        p_pan = (-optics.camera_offset_x_mm / (r_est * 1000.0)) * 1000.0
+        lat_mrad = math.atan2(-(xc - cam.optical_center[0]), optics.focal_length_px) * 1000.0 + p_pan
+
+        with self._lock:
+            if not self._bal_active or self._bal_state != "WALK_TO_IMPACT":
+                return
+            self._bal_impact_window.append((now, xc, by2_eff, float(inv_z), float(math.tan(dep_f)), float(lat_mrad)))
+            if len(self._bal_impact_window) > self.BALLISTIC_IMPACT_WINDOW_MAX:
+                self._bal_impact_window.pop(0)
+            if eff_capture_mono > last_walk_ts + 0.15:
+                self._bal_walk_inv_z.append(float(inv_z))
+                self._bal_walk_tan_dep.append(float(math.tan(dep_f)))
+                self._bal_last_walk_mono = eff_capture_mono
+
     def cancel_calibration(self, state=None):
         with self._lock:
             self._walk_active = False
+            self._bal_active = False
+            self._bal_state = "IDLE"
+            self._bal_impact_window.clear()
             if self._sweep_state == "SWEEPING":
                 self._sweep_state = self._idle_sweep_state()
                 self._sweep_returning_home = False
         if state is not None:
             state.command_bus.request_halt()
-            state.set_alert("SITE CALIBRATION CANCELED", duration=3.0)
+            state.set_alert("CALIBRATION CANCELED", duration=3.0)
 
     def reset_calibration(self, trigger_sweep: bool = False):
         with self._lock:
             op_h = self.data.operator_height_m
             self.data = SiteCalibrationData(operator_height_m=op_h)
             self._walk_active = False
+            self._bal_active = False
+            self._bal_state = "IDLE"
+            self._bal_shots.clear()
+            self._bal_walk_inv_z.clear()
+            self._bal_walk_tan_dep.clear()
+            self._bal_impact_window.clear()
             self._walk_inv_z.clear()
             self._walk_tan_dep.clear()
             self._passive_inv_z.clear()

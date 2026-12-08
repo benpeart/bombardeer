@@ -383,6 +383,8 @@ class HailoWildlifeDetector(BaseTargetDetector):
                 metric_optics, yard_top_mrad, roll_mrad, use_ground_range = (
                     self.state.site_calibration.get_ground_plane_params(self.cfg.optics, pan_at_cap)
                 )
+                get_prof = getattr(self.state.site_calibration, "get_yard_top_profile_copy", None)
+                yard_top_profile = get_prof() if callable(get_prof) else None
                 rejected = debug_info.setdefault("rejected_animals", [])
                 filtered = []
                 for d in dets:
@@ -402,6 +404,8 @@ class HailoWildlifeDetector(BaseTargetDetector):
                         roll_mrad=roll_mrad,
                         yard_top_mrad=yard_top_mrad,
                         use_ground_range=use_ground_range,
+                        yard_top_profile=yard_top_profile,
+                        pan_at_cap=pan_at_cap,
                     )
                     if not ok:
                         rejected.append({"reason": rej_reason, "box": d["box"], "probs": (pa, pp, pv)})

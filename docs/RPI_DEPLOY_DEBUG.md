@@ -31,6 +31,7 @@ bombardeer/
 │   ├── conftest.py                       # Stubs Pi-only libcamera/picamera2 on Windows/dev hosts
 │   ├── test_config.py
 │   ├── test_command_bus_and_web.py
+│   ├── test_ballistic_cal.py             # Exact quadratic drag & Shoot & Walk ballistic/site cal tests
 │   ├── test_home_rezero.py               # LoresFrameRing & automatic visual home re-zero tests
 │   ├── test_kalman_ballistics.py
 │   ├── test_range_accuracy_and_pin.py    # Inverse-variance range fusion & landmark pin tests
@@ -228,7 +229,20 @@ Bombardeer is designed to be set down at any new physical location (for example 
   * **Pan-indexed far ground edge (`yard_top_profile`):** Uses Lab color/luma ground-appearance segmentation (plus sky/texture cues) to lock onto the actual lawn-to-tree-base boundary at every pan angle, anchoring `tiling.py` horizon crops and the `ABOVE_HORIZON` bird veto.
   * **Camera roll (`roll_mrad`):** Measures horizon tilt from vertical edges (trunks/posts), compensates both horizon lines and ground-plane checks, and raises a HUD alert (`LEVEL MOUNT: Tilted X.X deg left/right`) if roll exceeds `2.5°` (`44 mrad`).
 
-### 6.2 How to "Walk to Calibrate" (`5'9"` Operator Walk-Test)
+### 6.2 All-in-One "Shoot & Walk" (Ballistics + Site Calibration from Your Phone)
+Run **Shoot & Walk** to solve **mount height, ground slope, muzzle velocity (`v0`), `drag_k`, and `tilt_calibration_trim_mrad`** in a single pass — with optional laser rangefinder input that also automatically sets your **Pin Range** landmark anchor.
+
+1. Open the Web Console (`http://bombardeer:5000`) on your phone, tap **Calibration & Tools -> Calibrate -> `Start Shoot & Walk`**.
+2. The turret disarms (`OFF`), switches to `WILDLIFE`, and slews to elevation stop #1 (`-80 mrad`). Confirm the yard is clear for `2 s` until the hero button turns red (**`FIRE SHOT`**).
+3. Choose `1`, `2`, or `3` rounds (2–3 rounds helps find the group center at long range) and tap **`FIRE SHOT`**. The turret immediately disarms (`T 0`) and levels the camera to `tilt = 0`.
+4. Walk out and stand upright on the impact center:
+   * **With a laser rangefinder (recommended for best 35–50 yd accuracy):** Range back to the turret, type the distance (`yd`, `ft`, or `m`) into **Actual range to turret (optional, auto-pins)**, and tap **`MARK IMPACT`**. That ground-truth range feeds both the 2D drag solver and the ground-plane fit (`4.0×` weight), and the farthest measured impact automatically populates `landmark_pin`.
+   * **Without a rangefinder:** Leave the box blank (`Auto`), stand upright in view for `1–2 s` until **`MARK IMPACT (~XX.X yd)`** turns green, and tap it.
+5. Walk back clear of the yard and repeat for the remaining elevation stops (`-35, +15, +60 mrad`, or tap **`Finish & Solve`** after `>= 2` impacts). Results save to `site_calibration.json` and take effect immediately in `motion_servo.py` and the HUD reticle; inspect `v0`, `drag_k`, `trim`, and `RMS` under **Calibration & Tools -> Diagnostics**.
+
+*(CLI `curl` actions on `POST /api/site_calibration`: `ballistic_start`, `ballistic_fire` (`rounds: 1..3`), `ballistic_mark` (optional `range_m`), `ballistic_skip`, `ballistic_finish`.)*
+
+### 6.2b Site-Only "Walk to Calibrate" (`5'9"` Operator Walk-Test — No Firing)
 A static pan-tilt camera cannot observe metric mount height (`camera_mount_height_m`) from rotation alone. Running a 15–20 second **Walk-Test** immediately solves both **`camera_mount_height_m`** and **`ground_slope_mrad`** using MegaDetector's standing `PERSON` detections and an exact projective Huber-IRLS fit (default operator height is **`5'9"` / `1.7526 m`**).
 
 #### Prerequisites
@@ -237,11 +251,11 @@ A static pan-tilt camera cannot observe metric mount height (`camera_mount_heigh
 
 #### Step-by-Step Procedure (Web Console)
 1. **Open the Bombardeer Web Console** (`http://bombardeer:5000`) on your phone or laptop.
-2. *(Optional)* If someone of a different height is walking, click **`Details ▾`** in the **Site Calibration** bar and adjust the **Walk-Test Operator Height** (`ft` / `in`) inputs (defaults to `5 ft 9 in` / `1.753 m`).
-3. **Click `Walk Cal (5'9")`** in the **Site Calibration** bar below the mode buttons:
+2. *(Optional)* If someone of a different height is walking, open **`Calibration & Tools -> Settings`** and adjust **Operator Height** (`ft` / `in`, defaults to `5 ft 9 in` / `1.753 m`).
+3. **Tap `Calibration & Tools -> Calibrate -> Walk Cal (5'9")`** (under *Site-Only Tools*):
    * If currently in `ARUCO` mode, `/api/site_calibration` automatically switches the detector to **`WILDLIFE`** (Hailo-8 NPU).
    * The turret immediately disarms to **`OFF / SAFE`**, forces `TRIGGER 0`, clears pending motion, levels tilt to **`0 mrad`** at the current pan, and locks out `TRACK` / `1-SHOT` / `ARM LIVE` (`SITE CALIBRATING` badge, HTTP `409` on mode changes until finished or canceled).
-   * The Web Console automatically opens **`Details ▾`**, enables **`Verify Grid`**, and shows live **Person Samples (`0 / 16`, min `8`)** and **Depth Span (`0.0 m / 5.5 m`, min `4.0 m`)** progress bars alongside the HUD banner.
+   * The Web Console enables **`Verify Grid`** and displays the **Walk Calibration** wizard banner with live **Person Samples (`0 / 16`, min `8`)** and **Depth Span (`0.0 m / 5.5 m`, min `4.0 m`)** progress bars.
 4. **Walk Out & Back Through the Yard:**
    * Step into view roughly **5–6 m** (~18 ft) in front of the turret, standing upright so both your head and feet are fully visible (`>= 10 px` inside the top and bottom frame edges).
    * Walk smoothly away out to **20–25 m** (~65–80 ft) and walk back toward the turret, pausing ~0.5 s every few meters when in `SCAN-12MP` (`~2.4–2.9 Hz`) so sharp frames span a wide depth range.
@@ -254,13 +268,13 @@ A static pan-tilt camera cannot observe metric mount height (`camera_mount_heigh
 
 #### Optional Far-Yard Accuracy Anchor (`Pin Range`)
 To lock long-range ground slope accurately out to `35–45 yd` (`32–41 m`) with a single click:
-1. Click **`Pin Range`** in the Site Calibration bar, enter the measured distance (`yd`, `ft`, or `m`) to a visible ground-contact landmark (tree base, fence post, walkway edge), and click that ground point on the live video.
+1. Open **`Calibration & Tools -> Calibrate`** and tap **`Pin Range`**, enter the measured distance (`yd`, `ft`, or `m`) to a visible ground-contact landmark (tree base, fence post, walkway edge), and click that ground point on the live video.
 2. The pin locks `ground_slope_mrad` immediately (`LANDMARK_PIN`), renders a purple `PIN` crosshair on **`Verify Grid`**, and automatically serves as a `4.0×` weighted far-range anchor during any subsequent Walk-Test. Click **`Clear Pin`** to remove it.
 
 *(CLI equivalent via `curl`: `POST /api/site_calibration` with `{"action":"walk_start"}` (optional `"operator_height_m"`), `{"action":"walk_finish"}`, `{"action":"pin_landmark","x_720":...,"y_720":...,"range_m":...}`, `{"action":"clear_landmark"}`, `{"action":"sweep"}`, `{"action":"cancel"}`, or `{"action":"reset"}`.)*
 
-### 6.3 Visually Verifying Site Configuration (`Verify Grid` & `Details ▾`)
-Click **`Verify Grid`** (in the Site Calibration bar or fullscreen overlay) and expand **`Details ▾`** to confirm the site geometry against your physical yard:
+### 6.3 Visually Verifying Site Configuration (`Verify Grid` & `Diagnostics`)
+Click **`Verify Grid`** in the header bar (or bottom-right in fullscreen) and open **`Calibration & Tools -> Diagnostics`** to confirm the site geometry and ballistics against your physical yard:
 
 * **Top Overlay Status Pill:** Shows green **`VERIFY GRID (WALK_TEST)`** (or `PASSIVE_STADIA`) with locked `H`, `Slope`, and `Roll` once calibrated; shows amber **`UNCALIBRATED FALLBACK`** beforehand.
 * **Three Horizontal Reference Lines (roll-compensated):**
@@ -270,7 +284,7 @@ Click **`Verify Grid`** (in the Site Calibration bar or fullscreen overlay) and 
 * **Projected Range Grid (`5m`–`40m`) & Scale Brackets:**
   * Check where the green `5m (16ft)`, `10m (33ft)`, `15m (49ft)`, and `20m (66ft)` lines cross known yard landmarks (walkway, driveway, trees).
   * Confirm the orange **`5'9" @ 10m`** bracket and green **`1.0m deer @ 20m`** bracket look proportional—or stand briefly on the `10m` line to confirm your body matches the orange bracket.
-* **Diagnostic Cards & Pan Treeline Profile (`Details ▾`):**
+* **Diagnostic Cards & Pan Treeline Profile (`Calibration & Tools -> Diagnostics`):**
   * **Mount Height & Ground Slope:** Confirm height matches your physical camera lens height (within ~0.1–0.2 m) and slope sign (`+` downhill, `-` uphill).
   * **Mount Roll:** Spirit-level bubble stays green/centered (`< 2.5°`).
   * **Fit & Sweep:** Walk-Test `RMS` residual should typically be `< 10–15 mrad` with `7 treeline stops (DONE)`.

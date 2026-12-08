@@ -140,8 +140,9 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
                     base_pan, base_tilt, tgt_v_pan, tgt_v_tilt = predicted_state
                     current_range_m = target_data.get("range_m", optics.default_fallback_range_m)
 
+                    active_bal, active_tilt_trim = state.site_calibration.get_ballistics_params(bal, optics)
                     tof_sec, drop_mrad, lead_pan_mrad, lead_tilt_mrad = compute_drag_ballistics(
-                        current_range_m, current_tilt, tgt_v_pan, tgt_v_tilt, bal
+                        current_range_m, current_tilt, tgt_v_pan, tgt_v_tilt, active_bal
                     )
 
                     # Policy-driven physical target elevation ceiling
@@ -163,7 +164,7 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
                                 ceil_clamped = True
 
                     world_pan = int(round(base_pan + lead_pan_mrad))
-                    world_tilt = int(round(aim_base_tilt + drop_mrad + optics.tilt_calibration_trim_mrad))
+                    world_tilt = int(round(aim_base_tilt + drop_mrad + active_tilt_trim))
 
                     pan_clamped = (world_pan < ctrl.pan_min_mrad or world_pan > ctrl.pan_max_mrad)
                     hw_tilt_clamped = (world_tilt < ctrl.tilt_min_mrad or world_tilt > ctrl.tilt_max_mrad)
@@ -172,7 +173,7 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
 
                     if pan_clamped or hw_tilt_clamped or ceil_clamped:
                         clamp_tilt_state = aim_base_tilt if ceil_clamped else (
-                            world_tilt - drop_mrad - optics.tilt_calibration_trim_mrad
+                            world_tilt - drop_mrad - active_tilt_trim
                         )
                         kf.clamp_position(
                             pan_clamped,

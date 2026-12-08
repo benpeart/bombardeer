@@ -8,7 +8,6 @@ VisionRuntime orchestrator + Cores 0-2 VisionMain loop + Core-1 HudEncoder threa
 - Drives systemd watchdog (sd_notify) and fenced monotonic Day/Dusk sensor switching.
 """
 
-from dataclasses import replace
 import gc
 import logging
 import math
@@ -26,8 +25,6 @@ from picamera2 import MappedArray, Picamera2
 from bombardeer_pkg.config import BombardeerConfig
 from bombardeer_pkg.control.ballistics import (
     compute_drag_ballistics,
-    compute_deer_head_ceiling_mrad,
-    compute_horizon_y_720,
     image_px_to_world_mrad,
     project_world_to_image_px,
 )
@@ -191,7 +188,6 @@ def _hud_encoder_worker(cfg: BombardeerConfig, state: SystemState, hud_queue: qu
     set_os_thread_name("HudEncoder", cpu_cores=[1])
     cam, optics, ctrl, bal = cfg.camera, cfg.optics, cfg.control, cfg.ballistics
     sx, sy = cam.scale_x, cam.scale_y
-    oc_x, oc_y = int(cam.optical_center[0] * sx), int(cam.optical_center[1] * sy)
 
     while not state.shutdown_event.is_set():
         try:
@@ -219,22 +215,9 @@ def _hud_encoder_worker(cfg: BombardeerConfig, state: SystemState, hud_queue: qu
         effective_coast_horizon = max(ctrl.coast_max_horizon_sec, npu_lat_sec + 1.0)
         rng_m = local_target.get("range_m", optics.default_fallback_range_m) if local_target else optics.default_fallback_range_m
 
-        metric_optics, yard_top_mrad, roll_mrad, _ = state.site_calibration.get_ground_plane_params(optics, p_mrad)
-        _, far_deer_head_mrad, _ = compute_deer_head_ceiling_mrad(metric_optics, far_ground_mrad=yard_top_mrad)
-        deer_ceil_optics = replace(metric_optics, ground_slope_mrad=far_deer_head_mrad, horizon_y_offset_720=0.0)
-        for hx in range(0, cam.display_width, 16):
-            hx_720 = hx / sx if sx > 0 else float(hx)
-            hy_metric = int(round(compute_horizon_y_720(t_mrad, cam, metric_optics, x_px=hx_720, roll_mrad=roll_mrad) * sy))
-            if 0 < hy_metric < cam.display_height:
-                cv2.line(annotated, (hx, hy_metric), (min(cam.display_width, hx + 8), hy_metric), (120, 110, 40), 1)
-            hy_deer = int(round(compute_horizon_y_720(t_mrad, cam, deer_ceil_optics, x_px=hx_720, roll_mrad=roll_mrad) * sy))
-            if 0 < hy_deer < cam.display_height and abs(hy_deer - hy_metric) >= 4:
-                cv2.line(annotated, (hx, hy_deer), (min(cam.display_width, hx + 6), hy_deer), (40, 140, 180), 1)
-
-        cv2.drawMarker(annotated, (oc_x, oc_y), (0, 255, 255), cv2.MARKER_CROSS, 16, 1)
-
-        _, drop_mrad, _, _ = compute_drag_ballistics(rng_m, t_mrad, 0.0, 0.0, bal)
-        total_tilt_adj = drop_mrad + optics.tilt_calibration_trim_mrad
+        active_bal, active_tilt_trim = state.site_calibration.get_ballistics_params(bal, optics)
+        _, drop_mrad, _, _ = compute_drag_ballistics(rng_m, t_mrad, 0.0, 0.0, active_bal)
+        total_tilt_adj = drop_mrad + active_tilt_trim
         conv_x = cam.optical_center[0] + int((-optics.camera_offset_x_mm / (rng_m * 1000.0)) * optics.focal_length_px)
         conv_y = cam.optical_center[1] + int(
             ((optics.camera_offset_y_mm / (rng_m * 1000.0)) * 1000.0 - total_tilt_adj) * (optics.focal_length_px / 1000.0)
@@ -608,6 +591,13 @@ class VisionRuntime:
                     mono_now=mono_now,
                     safe_for_sweep=safe_for_sweep,
                 )
+                state.site_calibration.step_ballistic_cal(
+                    pan_cap=cur_pan_mrad,
+                    tilt_cap=cur_tilt_mrad,
+                    hw_moving=cur_hw_moving,
+                    state=state,
+                    mono_now=mono_now,
+                )
                 state.home_rezero.step(
                     frame_lores=frame_lores,
                     capture_mono=capture_mono,
@@ -804,7 +794,12 @@ class VisionRuntime:
                     suppress_tracking = False
                     veto_boxes = debug_info.get("veto_boxes", [])
                     rejected = debug_info.get("rejected_animals", [])
-                    if state.site_calibration.is_walk_test_active():
+                    if state.site_calibration.is_ballistic_cal_active():
+                        state.site_calibration.ingest_ballistic_detections(
+                            veto_boxes, tilt_batch, eff_capture_mono
+                        )
+                        suppress_tracking = True
+                    elif state.site_calibration.is_walk_test_active():
                         state.site_calibration.ingest_walk_test_detections(
                             veto_boxes, tilt_batch, eff_capture_mono, state=state
                         )
