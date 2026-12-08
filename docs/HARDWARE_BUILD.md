@@ -26,7 +26,7 @@ This guide covers the complete Bill of Materials (BOM), mechanical drive ratios,
 | **Firing Solenoid** | Heschen `HS-1564B` or `HS-4564B` (24V DC Push-Pull) | 1 | Mechanical trigger actuation (`60 ms` pulse / `190 ms` cooldown) |
 | **Solenoid Driver Stage** | Logic-level N-Channel MOSFET (`IRLZ44N`) + `1N5408` flyback diode + `10 kΩ` pull-down | 1 | Isolates `GPIO 13` (`3.3V`) from inductive 24V solenoid coil switching |
 | **UART Bus Resistor** | `1 kΩ` 1/4W resistor | 1 | Couples `ESP32 TX2 (GPIO 17)` to the shared single-wire TMC2209 `PDN_UART` bus |
-| **Power Supply & Buck Converters** | 24V DC LiFePO4 / PSU + `24V -> 5V (5A)` USB-C PD buck + `24V -> 5V/3.3V` logic buck | 1 | Powers steppers & solenoid at 24V while supplying clean `5.1V / 5A` to Pi 5 |
+| **Power Supply & Buck Converters** | **24V DC PSU (`6A` min / `10A` recommended; `15A` IP67 for outdoor/IR expansion)** + `24V -> 5V (5A)` USB-C PD buck + `24V -> 5V/3.3V` logic buck | 1 | Worst-case simultaneous load is `~4.0–4.3A` at 24V (solenoid `1.5A`, steppers `~1.0–1.5A`, Pi 5 + Hailo-8 `~1.0–1.2A`, ESP32 `<0.1A`); `10A` prevents voltage sag on solenoid pulses |
 | **Manual Override Controller** | Xbox Series X/S Wireless Controller (BLE) | 1 | Optional Bluetooth manual jog, trigger test, and `'A'` button home zeroing |
 
 ### 1.3 Mechanical Drive & Frame Hardware
@@ -49,7 +49,7 @@ The ballistics and parallax solver (`bombardeer_pkg/control/ballistics.py` and `
   * **Vertical Offset (`camera_offset_y_mm`):** **`-60.0 mm`** (`60 mm` **below** the bore centerline).
   * **Sensor Orientation:** Mounted inverted (`hflip=True, vflip=True` applied in `_build_camera_config()`), with manual focus locked to tree-line hyperfocal infinity (`manual_lens_position: 0.0`).
 * **Site-Specific Geometry (Auto-Calibrated on Deployment):**
-  * **Mount Height (`camera_mount_height_m`), Yard Slope (`ground_slope_mrad`), Camera Roll (`roll_mrad`), and Far Ground Edge (`yard_top_profile`):** Automatically discovered per deployment by `SiteCalibrationManager` via the daylight boot sweep + **Walk to Calibrate** (`5'9"` operator walk-test) or passive stadia-to-ground convergence, and persisted in `site_calibration.json`. `optics.camera_mount_height_m` (default `1.15 m`) in `config.yaml` serves only as a fallback default. See [`RPI_DEPLOY_DEBUG.md`](RPI_DEPLOY_DEBUG.md) Section 6 for calibration steps.
+  * **Mount Height (`camera_mount_height_m`), Yard Slope (`ground_slope_mrad`), Camera Roll (`roll_mrad`), and Far Ground Edge (`yard_top_profile`):** Discovered per deployment by `SiteCalibrationManager` via the manual daylight **Boot Sweep**, **Walk to Calibrate** (`5'9"` operator walk-test), single-click **Pin Range** landmark anchoring, or passive stadia-to-ground convergence, and persisted in `site_calibration.json`. `optics.camera_mount_height_m` (default `1.15 m`) in `config.yaml` serves only as a fallback default. See [`RPI_DEPLOY_DEBUG.md`](RPI_DEPLOY_DEBUG.md) Section 6 for calibration steps.
 
 > **Note:** If you rebuild the camera bracket with different horizontal/vertical offsets relative to the barrel, update `optics.camera_offset_x_mm` and `optics.camera_offset_y_mm` in `config.yaml` before running `1-SHOT` (`CALIBRATE`) verification.
 
@@ -105,4 +105,4 @@ ESP32 GPIO 17 (TX2) ────[ 1 kΩ ]─────────┤         
 3. **Install Mechanical Hard Stops & Home Alignment:**
    * Assemble the `246T/37T` pan timing ring and `50:1` tilt worm drive, verifying smooth travel across `±180°` pan and `±22.5°` tilt without cable binding.
    * Level the barrel horizontally (`0 mrad` tilt) and point downrange (`0 mrad` pan), then send `H` (or press `'A'` on the Xbox controller) to latch `(0, 0) mrad`.
-   * Once placed in a new yard location, let the daylight boot sweep finish and run the `5'9"` **Walk to Calibrate** routine in [`RPI_DEPLOY_DEBUG.md`](RPI_DEPLOY_DEBUG.md).
+   * Once placed in a new yard location, run the manual daylight **Boot Sweep** and the `5'9"` **Walk to Calibrate** (and optional **Pin Range** landmark anchor) in [`RPI_DEPLOY_DEBUG.md`](RPI_DEPLOY_DEBUG.md).

@@ -151,16 +151,16 @@ XboxSeriesXControllerESP32_asukiaaa::Core xboxController;
 // Stepper & TMC2209 Configuration Constants
 // ============================================================================
 
-constexpr uint16_t PAN_RUN_MA = 1200;
-constexpr float PAN_HOLD_MULT = 0.50f;        // ~611 mA RMS hold against outdoor wind (IHOLD=10)
+constexpr uint16_t PAN_RUN_MA = 1400;         // ~rated RMS for 2.0A peak 17HS19-2004S1
+constexpr float PAN_HOLD_MULT = 0.25f;        // hold multiplier against outdoor wind
 constexpr bool PAN_FORCE_SPREADCYCLE = false; // Keep quiet StealthChop for slow deer tracking
 
 constexpr uint16_t TILT_RUN_MA = 1100;
 constexpr float TILT_HOLD_MULT = 0.15f; // Self-locking 50:1 worm gear needs minimal hold
 constexpr bool TILT_FORCE_SPREADCYCLE = false;
 
-constexpr int32_t PAN_STEPPER_ACCELERATION = 13500; // Benchmarked production acceleration (75% limit)
-constexpr uint32_t PAN_STEPPER_MAXSPEEDHZ = 11600;  // Benchmarked production max speed (80% limit)
+constexpr int32_t PAN_STEPPER_ACCELERATION = 6000;  // ~1,772 mrad/s^2 (>50% less inertial torque for cold-weather margin)
+constexpr uint32_t PAN_STEPPER_MAXSPEEDHZ = 3400;   // ~1,004 mrad/s (~64 RPM); safely above 850 mrad/s tracking cap
 constexpr uint32_t PAN_STEPPER_MINSPEEDHZ = 15;
 
 constexpr int32_t TILT_STEPPER_ACCELERATION = 50000; // Benchmarked production acceleration (~72% limit)
@@ -259,8 +259,9 @@ bool initTMC2209(TMC2209Stepper &driver, const char *axisName, uint16_t current_
         driver.pwm_autograd(true);    // Automatically tune PWM gradient
 
         // Threshold where driver switches from StealthChop to SpreadCycle:
-        // Set so standstill and low/mid speeds remain silent, while top speeds (>3000 Hz) engage SpreadCycle
-        driver.TPWMTHRS(200);
+        // 1200 -> ~625 Hz (~185 mrad/s on pan, ~25 mrad/s on tilt): standstill & slow tracking stay silent,
+        // while fast slews enter high-torque SpreadCycle well before motor torque drops off.
+        driver.TPWMTHRS(1200);
         DB_PRINTF("[TMC2209] %s Configured: %u mA RMS, StealthChop Standstill + Hybrid Switch\n", axisName, current_mA);
     }
 
@@ -582,7 +583,7 @@ void applyVelocityActuation()
 
     if (targetPanHz < PAN_STEPPER_MINSPEEDHZ)
     {
-        if (activePanDir != 0)
+        if (activePanDir != 0 || panStepper->isRunning())
         {
             panStepper->stopMove();
             activePanDir = 0;
@@ -625,7 +626,7 @@ void applyVelocityActuation()
 
     if (targetTiltHz < TILT_STEPPER_MINSPEEDHZ)
     {
-        if (activeTiltDir != 0)
+        if (activeTiltDir != 0 || tiltStepper->isRunning())
         {
             tiltStepper->stopMove();
             activeTiltDir = 0;

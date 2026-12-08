@@ -23,7 +23,7 @@ MegaDetector v6 (`MDV6-yolov9-c-1280.hef`) takes a square **`1280×1280×3` UINT
   * **`DAY_12MP` (`4608×2592`, `14.4 FPS`, `buffer_count=4`):** Unbinned full-sensor readout for maximum distant treeline detail.
   * **`DUSK_3MP` (`2304×1296`, `30.0 FPS`, `buffer_count=6`):** `2×2` binned readout for higher pixel SNR and faster frame cadence in low light or ArUco calibration mode.
   * Using `BGR888` on PiSP outputs RGB bytes directly in memory (`main_stream_is_rgb: true`), eliminating a full-frame CPU `BGR2RGB` conversion on every inference pass.
-* **`lores` Stream (`1280×720` `RGB888`):** Hardware-downscaled by the ISP for ArUco fiducial tracking, `VideoWriter` event archiving, timestamp-matched audit snapshots (`npu_lores_history`, `maxlen=12`), daylight boot-sweep analysis, and the `1280×720` Web HUD. All detection coordinates from `12 MP` or `3 MP` tiles normalize into this single canonical `1280×720` coordinate space.
+* **`lores` Stream (`1280×720` `RGB888`):** Hardware-downscaled by the ISP and written into a single always-on pre-allocated **`LoresFrameRing`** (`bombardeer_pkg/hardware/lores_ring.py`), which serves ArUco fiducial tracking, `VideoWriter` event pre-roll (`get_recent_frames`), timestamp-matched audit snapshots (`get_closest`, `<= 80 ms`), visual home re-zeroing (`get_last_stationary_home`), daylight boot-sweep analysis, and the `1280×720` Web HUD from one zero-allocation pool. All detection coordinates from `12 MP` or `3 MP` tiles normalize into this single canonical `1280×720` coordinate space.
 
 ### 2.1 Dual Hysteresis Lighting Controllers
 Evaluated at `~1 Hz` (blocked whenever a target is locked, confirming, recording, NPU inference is in flight, or site calibration owns turret motion):
@@ -107,9 +107,11 @@ Raw MDv6 Boxes (Canonical 1280x720, tagged with eff_capture_mono)
                   │
                   ├─ 3. Roll-Compensated Far Ground Edge & Ground-Plane Physical Gate
                   │     • Feet (y2) must not sit > horizon_feet_margin_720 above scanned far ground edge
-                  │     • When metric height/slope calibrated (WALK_TEST or PASSIVE_STADIA):
+                  │     • When metric height/slope calibrated (WALK_TEST, PASSIVE_STADIA, or LANDMARK_PIN):
                   │         - If net depression >= 25 mrad: height must be <= max_animal_height_m (default 1.85 m, Western VA whitetail buck)
-                  │         - Fused range = 70% ground-plane + 30% stadia (clamped 3.0–75.0 m)
+                  │         - Inverse-variance range fusion: rel_sigma_gnd = 0.015 / net_dep_rad vs
+                  │           rel_sigma_stadia = 0.18 (w_ground = var_s / (var_g + var_s)), smoothly shifting
+                  │           weight from ground-plane at near/mid range toward stadia at long range
                   │     • When uncalibrated on a new site (use_ground_range = False):
                   │         - Uses stadia_range_m directly & feeds passive ground-plane convergence
                   │
@@ -122,5 +124,5 @@ Raw MDv6 Boxes (Canonical 1280x720, tagged with eff_capture_mono)
                         • Locked tracking picks nearest candidate inside an elliptical (dx/gx, dy/gy) gate
                           (gx <= 220 px, gy in [45, 110] px, dt capped at 0.65 s) + radial range consistency
                           (|ΔR| <= 6.0 * dt_eff + max(1.6, 0.15 * R)) to block multi-deer herd swaps
-                        • Saves timestamp-matched ACQUIRE/VETO audit JPEG from npu_lores_history
+                        • Saves timestamp-matched ACQUIRE/VETO audit JPEG from LoresFrameRing
 ```

@@ -17,8 +17,8 @@ sudo systemctl restart bombardeer.service
 
 ; copy Images from Bombardeer to PC
 cd \src\bombardeer\
-scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/*20261128* recordings/
-scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/debug_snapshots/*20261128* recordings/debug_snapshots/
+scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/*20261201* recordings/
+scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/debug_snapshots/*20261201* recordings/debug_snapshots/
 
 
 

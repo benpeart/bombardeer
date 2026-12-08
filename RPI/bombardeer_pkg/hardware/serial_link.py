@@ -155,6 +155,10 @@ def turret_serial_worker(cfg: BombardeerConfig, state: SystemState):
                                 ser.write(b"T 1\n")
                                 state.inc_health("serial_tx_count", 1)
                                 log.info(f"[SERIAL] Solenoid FIRED (limit {active_pulse_limit * 1000:.0f} ms)")
+                    elif cmd == "HOME_ZERO":
+                        ser.write(b"H\n")
+                        state.inc_health("serial_tx_count", 1)
+                        log.info("[SERIAL] Sent HOME_ZERO ('H') to ESP32")
                     elif cmd == "SETPOINT":
                         ser.write(f"P {int(item['pan'])} {int(item['tilt'])}\n".encode("ascii"))
                         state.inc_health("serial_tx_count", 1)

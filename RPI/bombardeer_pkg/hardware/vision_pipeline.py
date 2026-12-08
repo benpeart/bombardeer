@@ -8,7 +8,6 @@ VisionRuntime orchestrator + Cores 0-2 VisionMain loop + Core-1 HudEncoder threa
 - Drives systemd watchdog (sd_notify) and fenced monotonic Day/Dusk sensor switching.
 """
 
-from collections import deque
 from dataclasses import replace
 import gc
 import logging
@@ -33,6 +32,7 @@ from bombardeer_pkg.control.ballistics import (
     project_world_to_image_px,
 )
 from bombardeer_pkg.control.motion_servo import motion_servoing_worker
+from bombardeer_pkg.hardware.lores_ring import LoresFrameRing
 from bombardeer_pkg.hardware.recorder import ensure_storage_headroom, video_recorder_worker
 from bombardeer_pkg.hardware.serial_link import turret_serial_worker
 from bombardeer_pkg.perception.aruco import ArucoTargetDetector
@@ -486,12 +486,12 @@ class VisionRuntime:
         sensor_switch_since_mono = 0.0
         fast_eval_until_mono = time.monotonic() + cam.sensor_boot_eval_sec + 3.0
 
-        pre_roll_cap = int(st.record_pre_roll_sec * cam.target_fps)
-        pre_roll_pool = np.empty((pre_roll_cap, cam.frame_height, cam.frame_width, 3), dtype=np.uint8)
-        pre_roll_idx = 0
-        pre_roll_count = 0
+        lores_ring = LoresFrameRing(
+            capacity=max(4, int(st.record_pre_roll_sec * cam.target_fps)),
+            height=cam.frame_height,
+            width=cam.frame_width,
+        )
         roi_scratch = None
-        npu_lores_history = deque(maxlen=12)
 
         try:
             while not state.shutdown_event.is_set():
@@ -589,6 +589,14 @@ class VisionRuntime:
                     and (tentative_streak == 0)
                     and (not is_recording)
                 )
+                lores_ring.push(
+                    frame_lores,
+                    capture_mono=capture_mono,
+                    pan_cap=pan_cap,
+                    tilt_cap=tilt_cap,
+                    hw_moving=cur_hw_moving,
+                    is_monochrome=is_monochrome,
+                )
                 state.site_calibration.step_boot_sweep(
                     frame_lores=frame_lores,
                     lux=float(metadata.get("Lux", 50.0)),
@@ -600,8 +608,22 @@ class VisionRuntime:
                     mono_now=mono_now,
                     safe_for_sweep=safe_for_sweep,
                 )
-                if need_native and frame_roi is not None:
-                    npu_lores_history.append((capture_mono, frame_lores.copy()))
+                state.home_rezero.step(
+                    frame_lores=frame_lores,
+                    capture_mono=capture_mono,
+                    pan_cap=pan_cap,
+                    tilt_cap=tilt_cap,
+                    cur_pan=cur_pan_mrad,
+                    cur_tilt=cur_tilt_mrad,
+                    hw_moving=cur_hw_moving,
+                    mode=cur_mode_loop,
+                    is_monochrome=is_monochrome,
+                    has_target=(state.get_primary_target() is not None or tentative_streak > 0),
+                    cal_owned=state.site_calibration.is_motion_owned(),
+                    state=state,
+                    mono_now=mono_now,
+                    lores_ring=lores_ring,
+                )
                 if mono_now - last_watchdog_mono >= 2.0:
                     last_watchdog_mono = mono_now
                     sd_notify("WATCHDOG=1")
@@ -684,7 +706,8 @@ class VisionRuntime:
                                 frame_roi = None
                                 frame_lores = None
                                 roi_scratch = None
-                                npu_lores_history.clear()
+                                lores_ring.clear()
+                                state.home_rezero.invalidate_reference("sensor_mode_switch")
                                 min_valid_capture_mono = time.monotonic()
                                 active_detector.discard_older_than(min_valid_capture_mono)
                                 picam2.stop()
@@ -693,7 +716,7 @@ class VisionRuntime:
                                 picam2.start()
                                 sensor_mode = desired_mode
                                 sensor_switch_candidate = None
-                                pre_roll_idx = pre_roll_count = frame_count = 0
+                                frame_count = 0
                                 fps_mono = time.monotonic()
                                 state.update_health(sensor_mode=sensor_mode)
                                 state.set_alert(f"SENSOR: {sensor_mode}", duration=2.5)
@@ -734,7 +757,6 @@ class VisionRuntime:
                     tentative_streak = 0
                     kf.reset()
                     state.clear_primary_target()
-                    npu_lores_history.clear()
                     sensor_switch_candidate = None
                     fast_eval_until_mono = mono_now + cam.sensor_boot_eval_sec + 3.0
 
@@ -774,15 +796,9 @@ class VisionRuntime:
                     last_processed_capture_mono = eff_capture_mono
                     pan_batch, tilt_batch = state.get_turret_pos_at_time(eff_capture_mono)
 
-                    # Resolve the exact lores frame matching eff_capture_mono for audit snapshots
-                    audit_frame = frame_lores
-                    if active_detector.uses_native_roi and npu_lores_history:
-                        best_ts, best_frm = min(
-                            npu_lores_history,
-                            key=lambda item: abs(item[0] - eff_capture_mono),
-                        )
-                        if abs(best_ts - eff_capture_mono) <= 0.08:
-                            audit_frame = best_frm
+                    # Resolve the exact lores frame matching eff_capture_mono from the unified ring
+                    matched_audit = lores_ring.get_closest(eff_capture_mono, max_delta_sec=0.08)
+                    audit_frame = matched_audit if matched_audit is not None else frame_lores
 
                     # Evaluate calibration ownership & scene-wide safety veto BEFORE candidate projection
                     suppress_tracking = False
@@ -956,32 +972,22 @@ class VisionRuntime:
                     lock_consecutive_frames = 0
 
                 if not is_recording:
-                    np.copyto(pre_roll_pool[pre_roll_idx], frame_lores)
-                    pre_roll_idx = (pre_roll_idx + 1) % pre_roll_cap
-                    pre_roll_count = min(pre_roll_cap, pre_roll_count + 1)
-
                     if target_locked and lock_consecutive_frames >= st.min_lock_frames_to_record:
                         is_recording = True
                         recording_start_mono = mono_now
                         live_fps = float(np.clip(sensor_fps if sensor_fps >= 5.0 else cam.target_fps, 10.0, 30.0))
-                        wanted = min(pre_roll_count, int(round(st.record_pre_roll_sec * live_fps)))
-                        if pre_roll_count < pre_roll_cap:
-                            saved = [pre_roll_pool[i].copy() for i in range(max(0, pre_roll_count - wanted), pre_roll_count)]
-                        else:
-                            off = pre_roll_cap - wanted
-                            saved = [pre_roll_pool[(pre_roll_idx + off + i) % pre_roll_cap].copy() for i in range(wanted)]
+                        wanted = int(round(st.record_pre_roll_sec * live_fps))
+                        saved = lores_ring.get_recent_frames(wanted)
                         try:
                             self.record_queue.put_nowait({"cmd": "start", "fps": round(live_fps, 1), "pre_roll": saved})
                         except queue.Full:
                             pass
-                        pre_roll_idx = pre_roll_count = 0
                 else:
                     if (
                         (mono_now - last_detection_mono) > st.record_post_roll_sec
                         or (mono_now - recording_start_mono) > st.max_recording_duration_sec
                     ):
                         is_recording = False
-                        pre_roll_idx = pre_roll_count = 0
                         try:
                             self.record_queue.put_nowait({"cmd": "stop"})
                         except queue.Full:

@@ -19,13 +19,16 @@ bombardeer/
     ├── state.py                       # SystemState (4 lock planes, WILDLIFE default) & TurretCommandBus
     ├── utils.py                       # Linux sched_setaffinity, sd_notify, audit snapshot writer
     ├── control/
-    │   ├── ballistics.py              # TargetKinematics, parallax, roll-aware horizon, 6'0" deer ceiling & drag ToF
+    │   ├── ballistics.py              # TargetKinematics, parallax, roll-aware horizon, inverse-variance fusion & drag ToF
+    │   ├── daylight_gate.py           # Solar-elevation daylight live-fire lockout (Night Arm: ON / 24H)
+    │   ├── home_rezero.py             # Automatic pre-move visual home verification & ESP32 'H' re-zeroing
     │   ├── kalman.py                  # Encapsulated 4-state TargetKalmanFilter (anisotropic Q/R & velocity clamp)
-    │   ├── site_calibration.py        # SiteCalibrationManager (boot sweep, 5'9" walk-test, passive stadia fit)
-    │   └── motion_servo.py            # 50 Hz dual-mode servo, latency-aware coasting/fire gate & calibration yield
+    │   ├── site_calibration.py        # SiteCalibrationManager (manual boot sweep, walk-test Huber+Tukey, landmark pin, passive fit)
+    │   └── motion_servo.py            # 50 Hz dual-mode servo, TrackingPolicy deadbands, daylight gate & re-zero/cal yield
     ├── hardware/
+    │   ├── lores_ring.py              # Unified always-on pre-allocated LoresFrameRing (pre-roll, audit lookup, home ref)
     │   ├── recorder.py                # Async 1280x720 event MP4 recorder & disk quota manager
-    │   ├── serial_link.py             # Non-reset 921.6k baud ESP32 UART worker
+    │   ├── serial_link.py             # Non-reset 921.6k baud ESP32 UART worker (P/V/X/T/H)
     │   └── vision_pipeline.py         # VisionRuntime, VisionMain (Cores 0–2) & HudEncoder (Core 1)
     ├── perception/
     │   ├── base.py                    # BaseTargetDetector abstract base class
@@ -55,12 +58,12 @@ Inside that worker process, `VisionRuntime.start()` spawns the `HailoNPUProcess`
 |  [Cores 0–2] VisionMain Thread (14.4–30 Hz)                                       |
 |              • Picamera2 capture_request() + post-capture (pan_cap, tilt_cap)     |
 |              • MappedArray minimal-ROI copy -> reusable roi_scratch               |
-|              • npu_lores_history (maxlen=12) for timestamp-matched audit frames   |
-|              • Daylight boot sweep & 5'9" walk-test orchestration                 |
+|              • Always-on LoresFrameRing (pre-roll, audit lookup & home re-zero)   |
+|              • SiteCalibrationManager & VisualHomeRezeroManager orchestration     |
 |              • 1 Hz fenced ISP Day/Dusk & HDR/Monochrome hysteresis evaluator     |
 |              • World-space tentative confirmation, nearest-neighbor locking,      |
 |                scene-wide VETO_ACTIVE safety abort & calibrated Kalman updates     |
-|              • Pre-roll ring buffer & systemd WATCHDOG=1 heartbeat (every 2.0 s)  |
+|              • systemd WATCHDOG=1 heartbeat (every 2.0 s)                         |
 |                                                                                   |
 |  [Core 1]    HudEncoder Thread (up to 15 Hz, active only when web clients open)   |
 |              • Projects locked target box into live (pan, tilt) pose              |
@@ -68,19 +71,19 @@ Inside that worker process, `VisionRuntime.start()` spawns the `HailoNPUProcess`
 |                reticle, boxes, high-contrast status pill & calibration banners    |
 |              • Encodes 1280x720 JPEG (quality=75) -> SystemState.set_latest_jpeg()|
 |                                                                                   |
+|  [Core 1]    VidRecorder Thread                                                   |
+|              • Writes 1280x720 event clips (2.0 s pre-roll + 3.0 s post-roll)     |
+|              • Enforces min_free_space_gb (5.0 GB) & max_recordings_storage_gb    |
+|                                                                                   |
 |  [Core 2]    HailoNPUProcess (Separate OS Process via multiprocessing.spawn)      |
 |              • Owns Hailo-8 PCIe VDevice & MDV6-yolov9-c-1280.hef                 |
 |              • Reads 12 MP / 3 MP ROI from POSIX SharedMemory via Pipe IPC        |
 |                                                                                   |
-|  [Core 2]    VidRecorder Thread                                                   |
-|              • Writes 1280x720 event clips (2.0 s pre-roll + 3.0 s post-roll)     |
-|              • Enforces min_free_space_gb (5.0 GB) & max_recordings_storage_gb    |
-|                                                                                   |
 |  [Core 3]    MotionServo Thread (Deterministic 50 Hz / 20 ms tick)                |
-|              • Yields & disarms trigger whenever SiteCalibrationManager owns bus  |
+|              • Yields to SiteCalibrationManager & VisualHomeRezeroManager         |
 |              • Forward-projects Kalman state to actuation timestamp               |
-|              • Computes drag ballistics, parallax & latency-scaled P/V commands   |
-|              • Enforces tilt/pan clamps, range ceiling & latency-aware fire gate  |
+|              • Computes drag ballistics, parallax & TrackingPolicy P/V commands   |
+|              • Enforces elevation ceiling, DaylightSafetyGate & fire interlocks   |
 |                                                                                   |
 |  [Core 3]    TurretSerial Thread (921,600 Baud UART)                              |
 |              • Drains TurretCommandBus (HALT / TRIGGER priority over motion)      |
@@ -92,11 +95,11 @@ Inside that worker process, `VisionRuntime.start()` spawns the `HailoNPUProcess`
 
 ## 3. Segregated Lock Architecture (`SystemState`)
 
-To eliminate priority inversion between 50 Hz motor control, 30 Hz camera capture, and HTTP streaming, shared state in `bombardeer_pkg/state.py` is partitioned across **four independent locks** plus owned sub-controllers (`command_bus`, `target_filter`, `site_calibration`):
+To eliminate priority inversion between 50 Hz motor control, 30 Hz camera capture, and HTTP streaming, shared state in `bombardeer_pkg/state.py` is partitioned across **four independent locks** plus owned sub-controllers (`command_bus`, `target_filter`, `site_calibration`, `home_rezero`, `daylight_gate`):
 
-1. **`_mode_lock`:** Guards `turret_mode` (`OFF`, `ON`, `CALIBRATE`, `ARMED`), `calibrate_primed`, and `_active_detector_type` (defaults to **`"WILDLIFE"`** on startup to avoid CPU-bound ArUco overhead).
+1. **`_mode_lock`:** Guards `turret_mode` (`OFF`, `ON`, `CALIBRATE`, `ARMED`), `calibrate_primed`, registered detectors, and `_active_detector_type` (defaults to **`"WILDLIFE"`** on startup to avoid CPU-bound ArUco overhead). Exposes `get_armed_substate()` (`"LIVE"` vs `"NIGHT_SCHEDULE"`) and detector-driven `get_tracking_policy(mode)`.
 2. **`_telemetry_lock`:** Guards instantaneous turret state (`pan_mrad`, `tilt_mrad`, `is_moving`, `is_firing`) and the **300-sample** `_telemetry_history` deque (`3–6 s` at `50–100 Hz`, `15 s` at `20 Hz`) used for retroactive capture-time pose interpolation across `110–350 ms` NPU cycles.
-3. **`_target_lock`:** Guards `_primary_target` (bounding box, center, fused range, `capture_mono`, `last_seen_mono`), health metrics (`serial_connected`, `sensor_mode`, `sensor_fps`, `npu_fps`, `npu_latency_ms`, `npu_scan_mode`, `recorder_active`, `free_disk_gb`), `get_npu_latency_sec()`, `site_calibration` status snapshot, and active HUD alerts.
+3. **`_target_lock`:** Guards `_primary_target` (bounding box, center, fused range, `capture_mono`, `last_seen_mono`), health metrics (`serial_connected`, `sensor_mode`, `sensor_fps`, `npu_fps`, `npu_latency_ms`, `npu_scan_mode`, `recorder_active`, `free_disk_gb`), `get_npu_latency_sec()`, `site_calibration` / `home_rezero` / `daylight_gate` status snapshots, and active HUD alerts.
 4. **`_frame_lock`:** Guards `_latest_jpeg` bytes and `_active_web_clients` so `/video_feed` streaming threads never contend with `MotionServo` or `VisionMain`.
 
 ---
@@ -110,10 +113,10 @@ In `VisionMain` (`bombardeer_pkg/hardware/vision_pipeline.py`), `capture_request
    $$t_{\text{capture}} = t_{\text{arrival}} - \left(t_{\text{boot\_now}} - \frac{\text{SensorTimestamp}}{10^9}\right) - 0.5 \cdot t_{\text{exposure}}$$
 3. `(pan_cap, tilt_cap) = state.get_turret_pos_at_time(capture_mono)` is queried *before* projecting `active_track_box` and calling `wildlife_detector.prepare_plan(..., tilt_cap, active_track_box, pan_mrad=pan_cap)`.
 4. Inside `MappedArray`, the minimal native ROI is copied via `np.copyto()` into a reusable `roi_scratch` NumPy buffer, `roi_view` and `m` are cleared, and `req_frame.release()` executes immediately in `finally`—preventing `BufferError: cannot close exported pointers exist`.
-5. Each frame submitted to the NPU appends `(capture_mono, frame_lores.copy())` to `npu_lores_history` (`deque(maxlen=12)`) so `ACQUIRE`, `VETO`, and `VETO_ACTIVE` audit snapshots draw boxes onto the exact frame that produced the detections (`<= 80 ms` match tolerance).
+5. Every captured `frame_lores` is copied once into the unified always-on **`LoresFrameRing`** (`bombardeer_pkg/hardware/lores_ring.py`) with its lightweight pose metadata `(capture_mono, pan_cap, tilt_cap, hw_moving, is_monochrome)`. This single pre-allocated pool eliminates separate per-frame audit heap copies and serves event video pre-roll (`get_recent_frames`), timestamp-matched `ACQUIRE`/`VETO`/`VETO_ACTIVE` audit snapshots (`get_closest(..., max_delta_sec=0.08)` in both `WILDLIFE` and `ARUCO` modes), and pre-move home re-zero references (`get_last_stationary_home`).
 
 ### 4.2 Transition Fencing (`DAY_12MP <-> DUSK_3MP`, Detector Switches & Serial Reconnect)
-Before reconfiguring Picamera2 or switching detectors, `VisionMain` ensures `wildlife_detector.is_idle()` and `not site_calibration.is_motion_owned()`, clears `roi_scratch` and `npu_lores_history`, calls `wildlife_detector.discard_older_than(min_valid_capture_mono)`, and runs `gc.collect()` after `picam2.stop()`. Any late NPU batch with `eff_capture_mono < min_valid_capture_mono` is dropped cleanly.
+Before reconfiguring Picamera2 or switching detectors, `VisionMain` ensures `wildlife_detector.is_idle()` and `not site_calibration.is_motion_owned()`, clears `roi_scratch` and `lores_ring`, calls `state.home_rezero.invalidate_reference("sensor_mode_switch")` and `wildlife_detector.discard_older_than(min_valid_capture_mono)`, and runs `gc.collect()` after `picam2.stop()`. Any late NPU batch with `eff_capture_mono < min_valid_capture_mono` is dropped cleanly.
 
 ---
 
@@ -132,7 +135,7 @@ $$\Delta\theta_{\text{pan,parallax}} = \frac{-\text{OffsetX}}{D} \times 1000 \qu
 
 $$\omega_{\text{pan,max}}(R) = \min\!\left(850,\ \frac{1000 \cdot v_{\max}}{R}\right), \qquad \omega_{\text{tilt,max}}(R) = \min\!\left(180,\ \frac{1000 \cdot H \cdot v_r}{R^2 + H^2} + \frac{1000 \cdot v_z}{R}\right)$$
 
-Measurement variances reflect real night-IR and grazing bounding-box jitter ($\sigma_{\text{pan}} = 3.0\text{ px} \cdot \text{mrad/px}$, $\sigma_{\text{tilt}} = 4.5\text{ px} \cdot \text{mrad/px}$, $R_{\text{meas}} = \sigma^2$), preventing grazing head-bobbing (`±8–11 mrad`) from exciting spurious tilt velocity.
+Measurement variances combine optical pixel jitter ($\sigma_{\text{pan,px}} = 3.0\text{ px} \cdot \text{mrad/px}$, $\sigma_{\text{tilt}} = 4.5\text{ px} \cdot \text{mrad/px}$) with a $1/R$ grazing head/body articulation term (`body_jitter_pan_m = 0.08 m` in pan, $R_{\text{meas}} = \sigma^2$), preventing close-range grazing head-bobbing and sway from exciting spurious pan/tilt velocity.
 
 ### 5.3 Encapsulated 4-State Kalman Filter with Damped Coasting (`kalman.py`)
 `TargetKalmanFilter` tracks `[pan_mrad, tilt_mrad, v_pan_mrad_s, v_tilt_mrad_s]` in world coordinates with all state access and clamping atomic under `self._lock`:
@@ -157,23 +160,47 @@ $$\theta_{\text{lead,pan}} = v_{\text{pan}} \cdot \text{ToF}, \qquad \theta_{\te
 
 ## 6. Zero-Config Site Self-Calibration & Web Verification (`site_calibration.py`, `web/`)
 
-`SiteCalibrationManager` eliminates per-location edits to `config.yaml` using camera-only software calibration persisted in `site_calibration.json`:
+`SiteCalibrationManager` eliminates per-location edits to `config.yaml` using camera-only software calibration persisted via power-loss-safe atomic writes (`fsync` + `.bak` fallback) in `site_calibration.json`:
 
-1. **Daylight Boot Sweep & Relocation Detection:** Compares a `16×9` normalized luma fingerprint of the home view on first daylight (`corr >= 0.65` skips sweep). On a new site, runs a 7-stop pan sweep (`-750` to `+750 mrad` at `tilt = 0`) using Lab color/luma ground-appearance segmentation combined with sky/texture cues to lock onto the pan-indexed far ground edge (`yard_top_profile`) and estimates camera roll (`roll_mrad`) from smooth vertical edges. If triggered in the dark, defers cleanly to `PENDING_DAYLIGHT` without holding motion ownership.
-2. **Exact Projective `5'9"` (`1.7526 m`) Walk-Test Fit:** Disarms the turret (`OFF`, `request_trigger(0)`, `clear_motion()`, `request_setpoint(cur_pan, 0)` so `_halt_pending` never drops the tilt-leveling command), consumes barrel-masked `veto_boxes` from `MDV6Decoder1280` (with an extra standing-person aspect filter `bh/bw >= 1.30`, unclipped, `bh >= 30`), and solves `(camera_mount_height_m, ground_slope_mrad)` via 8-iteration Huber IRLS with zero small-angle approximation:
+1. **Manual Daylight Boot Sweep:** Disabled on boot by default (`auto_boot_sweep=False`) so unattended reboots never move the turret. Triggered manually via **`Boot Sweep`**, it runs a 7-stop pan sweep (`-750` to `+750 mrad` at `tilt = 0`) using shadow-invariant Lab ground clustering (`0.20×` `L*` weight) with a NoIR cool-sky guard (`B >= R - 4` so bright pink sunlit grass never triggers `SKY`) to map `yard_top_profile` and estimates `roll_mrad` from vertical edges. If daylight is insufficient, it aborts immediately, returns to `(0, 0)`, and does **not** reschedule.
+2. **Exact Projective `5'9"` (`1.7526 m`) Walk-Test Fit:** Disarms the turret (`OFF`, `request_trigger(0)`, `clear_motion()`, `request_setpoint(cur_pan, 0)`), consumes barrel-masked standing `PERSON` boxes (`bh/bw >= 1.30`, unclipped, `bh >= 30`), and solves `(camera_mount_height_m, ground_slope_mrad)` using **6 convex Huber IRLS iterations followed by 4 redescending Tukey biweight polish iterations** with depth weighting (`sqrt(Z / 10)`), zeroing out high-leverage crouched/corrupted samples:
    $$\frac{1}{Z_i} = \frac{\tan(\theta_{\text{feet}, i}) - \tan(\theta_{\text{head}, i})}{H_{\text{op}}}, \qquad \tan(\theta_{\text{feet}, i}) = \tan(s) + H_{\text{cam}} \cdot \frac{1}{Z_i}$$
-3. **Passive Stadia-to-Ground Convergence:** On an uncalibrated new site where no Walk-Test was run, `get_ground_plane_params()` returns `use_ground_range = False` (stadia-only ranging with far-ground-edge `ABOVE_HORIZON` active) while `observe_passive_wildlife()` accumulates wildlife `(1 / stadia_range_m, tan(dep_feet))` observations and promotes to `"PASSIVE_STADIA"` once `>= 15` points span `>= 5.0 m` (`rms <= 35 mrad`).
-4. **Web Console API & Visual Verification (`web/app.py`, `templates/index.html`):**
-   * Authenticated `/api/site_calibration` (`GET`/`POST`) exposes full calibration metrics, `yard_top_profile`, active optics, and `deer_far_head_mrad`, and handles `walk_start` (auto-switching to `WILDLIFE`), `walk_finish`, `sweep` (rejected if `ARMED`/`CALIBRATE`), `cancel`, and `reset`. `/api/mode` blocks `ON`/`CALIBRATE`/`ARMED` (`HTTP 409`) while calibration owns motion, and `OFF` cancels active calibration immediately.
-   * The compact single-screen console integrates `Perception` toggles into the header, provides one-click Walk Cal controls with live sample/depth progress bars, displays height/slope/roll/fit cards plus an unstretched Pan Treeline Profile SVG, and renders a live roll-compensated **`Verify Grid`** SVG overlay (`FAR DEER HEAD 6'0"`, `METRIC HORIZON`, `FAR GROUND EDGE`, `5m–40m` range lines, and `5'9" @ 10m` / `1.0m deer @ 20m` scale brackets).
+3. **Landmark Range Pinning (`Pin Range` / `LANDMARK_PIN`):** `set_landmark_pin()` lets an operator click any ground-contact landmark at a known distance (`5–150 m`, `35–45 yd` ideal) on the video feed to lock `ground_slope_mrad` directly (`metric_source = "LANDMARK_PIN"`) and persist `landmark_pin` in `site_calibration.json`. When a Walk-Test is run later, the saved pin is included as a `4.0×` weighted far-range anchor.
+4. **Passive Stadia-to-Ground Convergence:** On an uncalibrated new site, `get_ground_plane_params()` returns `use_ground_range = False` (stadia-only ranging with far-ground-edge `ABOVE_HORIZON` active) while `observe_passive_wildlife()` accumulates `(1 / stadia_range_m, tan(dep_feet))` observations and promotes to `"PASSIVE_STADIA"` once `>= 15` points span `>= 5.0 m` (`rms <= 35 mrad`). Once calibrated, `evaluate_ground_plane()` fuses ground-plane and stadia ranges via **inverse-variance weighting** (`rel_sigma_gnd = 0.015 / net_dep_rad` vs `rel_sigma_stadia = 0.18`).
+5. **Web Console API & Visual Verification (`web/app.py`, `templates/index.html`):**
+   * Authenticated `/api/site_calibration` (`GET`/`POST`) exposes full calibration metrics, `yard_top_profile`, `landmark_pin`, active optics, and `deer_far_head_mrad`, and handles `walk_start`, `walk_finish`, `sweep`, `pin_landmark`, `clear_landmark`, `cancel`, and `reset`. `/api/mode` blocks `ON`/`CALIBRATE`/`ARMED` (`HTTP 409`) while calibration owns motion, and `OFF` cancels active calibration immediately.
+   * The console integrates `Perception` toggles and the **`Night Arm`** daylight gate readout into the header, provides Walk Cal / Pin Range controls, displays height/slope/roll/fit cards plus a Pan Treeline Profile SVG, and renders a live roll-compensated **`Verify Grid`** SVG overlay (`FAR DEER HEAD 6'0"`, `METRIC HORIZON`, `FAR GROUND EDGE`, `5m–40m` range lines, `5'9" @ 10m` / `1.0m deer @ 20m` brackets, and the live-reprojected `PIN` marker).
 
 ---
 
-## 7. 50 Hz Latency-Aware Motion Servo & Firing Gates (`motion_servo.py`)
+## 7. Automatic Pre-Move Visual Home Re-Zeroing (`home_rezero.py`)
+
+Because the ESP32 step counter is open-loop, `VisualHomeRezeroManager` provides closed-loop return-to-home verification with **zero idle compute** and no manual snapshot step:
+
+1. **Lazy Pre-Move Frame Capture:** While stationary at `(0, 0)`, `VisualHomeRezeroManager` performs no image downscaling. The instant a target locks or the turret departs home (`|pan| > 5`, `|tilt| > 5`, or `hw_moving`), it calls `lores_ring.get_last_stationary_home()` to grab the crisp pre-acceleration frame immediately preceding departure and converts that single frame once to `640×360` grayscale.
+2. **Site-Agnostic Background Matching (`measure_home_shift_mrad()`):** When the turret returns to `(0, 0)` and settles (`0.40 s`), normalized cross-correlation (`TM_CCOEFF_NORMED`) with quadratic sub-pixel peak refinement measures `(corr_pan_mrad, corr_tilt_mrad)`. Only the rigidly mounted right-side barrel (`x > 75%`) is masked out (preventing a false `(0, 0)` correlation peak); the full vertical frame is used with no hardcoded porch-rail crop.
+3. **Drift Threshold & Anti-Random-Walk Anchor Retention:**
+   * **`<= 3.0 mrad` (`~1.6 px`):** Verified OK. If the residual is `1.5–3.0 mrad` with high correlation (`>= 0.85`) and age `<= 10 min`, the frozen anchor is **retained** for the next excursion so consecutive sub-threshold slips sum and trigger correction instead of random-walking off home.
+   * **`> 3.0 mrad` (with `corr >= 0.65` and within `±350 mrad` pan / `±175 mrad` tilt):** Takes temporary motion ownership (`is_motion_owned() == True`), commands up to `2` corrective `P` nudges to cancel the offset, and sends `HOME_ZERO` (`H`) to lock the ESP32 back to true physical `(0, 0)`, raising a `HOME RE-ZEROED` alert.
+   * **Safety & Preemption:** Any new wildlife lock, switch to `OFF`, or active site calibration immediately aborts correction and yields control. Sensor switches (`DAY_12MP <-> DUSK_3MP`) or serial disconnects invalidate the reference.
+
+---
+
+## 8. Solar-Elevation Daylight Safety Gate (`daylight_gate.py`)
+
+`DaylightSafetyGate` prevents accidental daytime live-fire while leaving the turret in `ARMED` mode 24/7:
+
+* Resolves site coordinates in the background and computes live solar elevation (`sun_elevation_deg`) plus the next dusk/dawn transition (`next_transition_unix`).
+* When **`Night Arm: ON`** (`night_only_arm: true`, toggled via `POST /api/mode`), `ARMED` mode transitions to `armed_substate = "NIGHT_SCHEDULE"` during daylight (tracking stays active, but `motion_servo.py` locks out `T 1` solenoid firing until dusk) and fails safe (`daylight_standby = True`) if location or clock sync is unavailable (`LOCATION_UNKNOWN` / `CLOCK_UNSYNCED`).
+* Switching to **`Night Arm: 24H`** (`night_only_arm: false`) permits live fire at any solar elevation.
+
+---
+
+## 9. 50 Hz Latency-Aware Motion Servo & Firing Gates (`motion_servo.py`)
 
 Every `20 ms` (`motion_loop_interval_sec = 0.020`), `motion_servoing_worker()` executes:
 
-1. **Calibration Motion Yield:** If `state.site_calibration.is_motion_owned()` is `True` (during a boot sweep or Walk-Test), immediately disarms trigger, stops velocity tracking, resets the Kalman filter, and yields the command bus.
+1. **Calibration & Home Re-Zero Yield:** If `state.site_calibration.is_motion_owned()` is `True`, immediately disarms trigger, stops velocity tracking, resets the Kalman filter, and yields the command bus. During idle auto-home, if `state.home_rezero.is_motion_owned()` is `True`, `MotionServo` yields so it never fights corrective re-zero nudges before `H` fires (while live target acquisition always preempts re-zeroing).
 2. **Latency-Aware Coasting & Horizon Expiry (Driven by `capture_age`):**
    * `npu_lat_sec = state.get_npu_latency_sec()`.
    * `effective_decay_onset = max(coast_decay_onset_sec, npu_lat_sec + 0.25)` and `effective_coast_horizon = max(coast_max_horizon_sec, npu_lat_sec + 1.0)`.
@@ -182,10 +209,10 @@ Every `20 ms` (`motion_loop_interval_sec = 0.020`), `motion_servoing_worker()` e
 4. **Dual-Mode Hysteresis (`P` vs. `V`), Ballistic Coast Guard & Tilt Deadband Hysteresis:**
    * **Mode 1 — Ballistic Setpoint (`P <pan> <tilt>`):** Engages when radial error exceeds `ballistic_acquire_mrad` (`120 mrad`), or aborts continuous pursuit if error exceeds `ballistic_abort_mrad` (`260 mrad`). During extended dropouts (`capture_age > effective_decay_onset + 0.35`), holds the converged wait setpoint instead of issuing repeated blind slews.
    * **Mode 2 — Continuous Velocity Pursuit (`V <pan_s> <tilt_s>`):** Throttled to `<= 25 Hz` (`setpoint_min_interval_sec = 0.040`) with `latency_scale = max(0.65, min(1.0, 1.0 - 1.5 * max(0.0, npu_lat_sec - 0.160)))`:
-     * **Pan (`4.0 mrad` deadband):** `kp = 1.30` (`<= 25 mrad`) / `2.00` (`> 25 mrad`), `kv = 0.65` / `0.85`, clamped to **`±850 mrad/s`**.
-     * **Tilt (`10.0 mrad` enter / `4.0 mrad` exit hysteresis in `WILDLIFE` `ON`/`ARMED`; `4.0 mrad` in `ARUCO`/`CALIBRATE`):** `kp = 1.05` (`<= 25 mrad`) / `1.45` (`> 25 mrad`), `kv = 0.40` / `0.55`, clamped to **`±300 mrad/s`**, eliminating vertical chatter during stationary grazing.
+     * **Pan (policy-driven `pan_enter_deadband_mrad` / `pan_exit_deadband_mrad` hysteresis):** `kp = 1.30` (`<= 25 mrad`) / `2.00` (`> 25 mrad`), `kv = 0.65` / `0.85`, clamped to **`±850 mrad/s`**, eliminating close-range grazing bursts.
+     * **Tilt (policy-driven `tilt_enter_deadband_mrad` / `tilt_exit_deadband_mrad` hysteresis):** `kp = 1.05` (`<= 25 mrad`) / `1.45` (`> 25 mrad`), `kv = 0.40` / `0.55`, clamped to **`±300 mrad/s`**, eliminating vertical chatter during stationary grazing.
 5. **Latency-Aware Slew-Gated Firing Interlock (`T 1`):** Trigger engagement requires **all** of:
-   * Mode is `ARMED` (`cfg.web.armed_allowed == True`) or `CALIBRATE` (`primed == True`).
+   * Mode is `ARMED` (`cfg.web.armed_allowed == True` **and** `state.daylight_gate.is_live_fire_allowed() == True`) or `CALIBRATE` (`primed == True`).
    * Serial link connected and target range within `[min_valid_range_m, max_engage_range_m]`.
    * `capture_age <= fire_data_freshness_sec + max(0.160, npu_lat_sec + 0.080)` **and** arrival gap `time_since_seen <= max(fire_data_freshness_sec, npu_lat_sec + 0.120)`.
    * Radial aim error `<= fire_deadband_mrad` (or `calibrate_deadband_mrad` in `CALIBRATE`).

@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 from bombardeer_pkg.config import BombardeerConfig
 from bombardeer_pkg.control.kalman import TargetKalmanFilter
 from bombardeer_pkg.control.daylight_gate import DaylightSafetyGate
+from bombardeer_pkg.control.home_rezero import VisualHomeRezeroManager
 from bombardeer_pkg.control.site_calibration import SiteCalibrationManager
 from bombardeer_pkg.perception.base import TrackingPolicy, get_default_tracking_policy
 
@@ -31,11 +32,13 @@ class TurretCommandBus:
         self._lock = threading.Lock()
         self._halt_pending = False
         self._trigger_pending: Optional[dict] = None
+        self._home_zero_pending = False
         self._motion_pending: Optional[dict] = None
 
     def request_halt(self):
         with self._lock:
             self._halt_pending = True
+            self._home_zero_pending = False
             self._motion_pending = None
             self._trigger_pending = {"cmd": "TRIGGER", "state": 0, "pulse_len": None, "timestamp_mono": time.monotonic()}
 
@@ -54,20 +57,29 @@ class TurretCommandBus:
                 "timestamp_mono": ts,
             }
 
+    def request_home_zero(self):
+        with self._lock:
+            if self._halt_pending:
+                return
+            self._motion_pending = None
+            self._home_zero_pending = True
+
     def request_setpoint(self, pan: int, tilt: int):
         with self._lock:
             if self._halt_pending:
                 return
+            self._home_zero_pending = False
             self._motion_pending = {"cmd": "SETPOINT", "pan": int(pan), "tilt": int(tilt)}
 
     def request_velocity(self, pan_s: int, tilt_s: int):
         with self._lock:
             if self._halt_pending:
                 return
+            self._home_zero_pending = False
             self._motion_pending = {"cmd": "VELOCITY", "pan_s": int(pan_s), "tilt_s": int(tilt_s)}
 
     def drain(self) -> List[dict]:
-        """Atomically returns ordered commands: [HALT?, TRIGGER?, MOTION?]."""
+        """Atomically returns ordered commands: [HALT?, TRIGGER?, HOME_ZERO?, MOTION?]."""
         out: List[dict] = []
         with self._lock:
             if self._halt_pending:
@@ -76,6 +88,9 @@ class TurretCommandBus:
             if self._trigger_pending is not None:
                 out.append(self._trigger_pending)
                 self._trigger_pending = None
+            if self._home_zero_pending:
+                out.append({"cmd": "HOME_ZERO"})
+                self._home_zero_pending = False
             if self._motion_pending is not None:
                 out.append(self._motion_pending)
                 self._motion_pending = None
@@ -98,6 +113,7 @@ class SystemState:
         self.wildlife_detector = None
         self._detectors: Dict[str, object] = {}
         self.site_calibration = SiteCalibrationManager(cfg)
+        self.home_rezero = VisualHomeRezeroManager(cfg)
         self.daylight_gate = DaylightSafetyGate(cfg)
 
         # Lock 0: Engagement mode & active detector
@@ -301,6 +317,7 @@ class SystemState:
         snap["active_alert"] = snap["last_alert"] if now_mono < snap["alert_until_mono"] else None
         snap["uptime_sec"] = round(now_mono - self.start_mono, 1)
         snap["site_calibration"] = self.site_calibration.get_status_dict()
+        snap["home_rezero"] = self.home_rezero.get_status_dict()
         snap["daylight_gate"] = self.daylight_gate.get_status_dict()
         snap["armed_substate"] = self.get_armed_substate()
         return snap

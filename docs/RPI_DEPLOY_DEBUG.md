@@ -24,11 +24,16 @@ bombardeer/
 │   ├── android-chrome-192x192.png        # 192x192 Android/Chrome icon
 │   ├── android-chrome-512x512.png        # 512x512 PWA splash icon
 │   └── site.webmanifest                  # Web app manifest JSON
+├── tools/                                # Standalone bench & field verification utilities
+│   ├── test_pan_drift.py / .md           # Serial round-trip pan slew repeatability test & runbook
+│   └── test_pan_drift_auto.py / .md      # Camera-verified sub-pixel pan drift test & runbook
 ├── tests/                                # Offline & on-device pytest regression suite
 │   ├── conftest.py                       # Stubs Pi-only libcamera/picamera2 on Windows/dev hosts
 │   ├── test_config.py
 │   ├── test_command_bus_and_web.py
+│   ├── test_home_rezero.py               # LoresFrameRing & automatic visual home re-zero tests
 │   ├── test_kalman_ballistics.py
+│   ├── test_range_accuracy_and_pin.py    # Inverse-variance range fusion & landmark pin tests
 │   ├── test_tiling_and_decoder.py
 │   ├── test_latency_and_tracking_regressions.py
 │   ├── test_scene_veto.py
@@ -38,13 +43,16 @@ bombardeer/
     ├── state.py                          # SystemState (4 lock planes, WILDLIFE default) & TurretCommandBus
     ├── utils.py                          # Thread affinity, sd_notify, audit snapshot writer
     ├── control/
-    │   ├── ballistics.py                 # TargetKinematics, parallax, roll-aware horizon, 6'0" deer ceiling & drag ToF
+    │   ├── ballistics.py                 # TargetKinematics, parallax, inverse-variance fusion, 6'0" ceiling & drag ToF
+    │   ├── daylight_gate.py              # Solar-elevation daylight live-fire lockout (Night Arm: ON / 24H)
+    │   ├── home_rezero.py                # Automatic pre-move visual home verification & ESP32 'H' re-zeroing
     │   ├── kalman.py                     # Thread-safe 4-state TargetKalmanFilter (anisotropic Q/R & velocity clamp)
-    │   ├── site_calibration.py           # Daylight boot sweep, 5'9" Walk-Test Huber fit & passive stadia convergence
-    │   └── motion_servo.py               # 50 Hz dual-mode servo, latency-aware fire gate & calibration yield
+    │   ├── site_calibration.py           # Manual boot sweep, Huber+Tukey walk-test, landmark pin & passive fit
+    │   └── motion_servo.py               # 50 Hz dual-mode servo, TrackingPolicy deadbands, daylight gate & yields
     ├── hardware/
+    │   ├── lores_ring.py                 # Unified always-on pre-allocated LoresFrameRing
     │   ├── recorder.py                   # Async 1280x720 event video recorder & quota manager
-    │   ├── serial_link.py                # Non-reset 921.6k baud ESP32 UART worker
+    │   ├── serial_link.py                # Non-reset 921.6k baud ESP32 UART worker (P/V/X/T/H)
     │   └── vision_pipeline.py            # VisionRuntime, VisionMain (Cores 0–2) & HudEncoder (Core 1)
     ├── perception/
     │   ├── base.py                       # BaseTargetDetector interface
@@ -244,7 +252,12 @@ A static pan-tilt camera cannot observe metric mount height (`camera_mount_heigh
    * **Timeout:** Auto-evaluates and exits after **`45 seconds`**. Click **`Cancel`** (or **`OFF`**) at any time to abort without saving.
 6. **Re-enable Tracking:** Once clear of the yard and visually verified (Section 6.3), switch back to **`TRACK`** (safe) or lift the **`LIFT TO ARM`** cover (`4 s` countdown) to enter **`ARMED`**.
 
-*(CLI equivalent via `curl`: `POST /api/site_calibration` with `{"action":"walk_start"}` (optional `"operator_height_m"`), `{"action":"walk_finish"}`, `{"action":"sweep"}`, `{"action":"cancel"}`, or `{"action":"reset"}`.)*
+#### Optional Far-Yard Accuracy Anchor (`Pin Range`)
+To lock long-range ground slope accurately out to `35–45 yd` (`32–41 m`) with a single click:
+1. Click **`Pin Range`** in the Site Calibration bar, enter the measured distance (`yd`, `ft`, or `m`) to a visible ground-contact landmark (tree base, fence post, walkway edge), and click that ground point on the live video.
+2. The pin locks `ground_slope_mrad` immediately (`LANDMARK_PIN`), renders a purple `PIN` crosshair on **`Verify Grid`**, and automatically serves as a `4.0×` weighted far-range anchor during any subsequent Walk-Test. Click **`Clear Pin`** to remove it.
+
+*(CLI equivalent via `curl`: `POST /api/site_calibration` with `{"action":"walk_start"}` (optional `"operator_height_m"`), `{"action":"walk_finish"}`, `{"action":"pin_landmark","x_720":...,"y_720":...,"range_m":...}`, `{"action":"clear_landmark"}`, `{"action":"sweep"}`, `{"action":"cancel"}`, or `{"action":"reset"}`.)*
 
 ### 6.3 Visually Verifying Site Configuration (`Verify Grid` & `Details ▾`)
 Click **`Verify Grid`** (in the Site Calibration bar or fullscreen overlay) and expand **`Details ▾`** to confirm the site geometry against your physical yard:
@@ -266,7 +279,19 @@ Click **`Verify Grid`** (in the Site Calibration bar or fullscreen overlay) and 
 ### 6.4 Hands-Off Fallback (Skipping the Walk-Test)
 If you set the turret down in a new spot and do **not** run a Walk-Test:
 * Bombardeer automatically sets `use_ground_range = False` until metric height is learned—keeping the scanned far-ground-edge `ABOVE_HORIZON` veto active while using `stadia_range_m` directly so an uncalibrated mount height never triggers false `HEIGHT` rejections.
-* As wildlife detections occur across the yard, `SiteCalibrationManager.observe_passive_wildlife()` passively collects `(1 / stadia_range_m, tan(dep_feet))` pairs. Once **`>= 15` observations** span **`>= 5.0 m`** of depth with low residual (`<= 35 mrad`), it automatically locks `"metric_source": "PASSIVE_STADIA"`, re-enables `70% / 30%` ground-plane range fusion and `HEIGHT` vetoes, and saves `site_calibration.json`. Running a Walk-Test at any time overrides passive calibration.
+* As wildlife detections occur across the yard, `SiteCalibrationManager.observe_passive_wildlife()` passively collects `(1 / stadia_range_m, tan(dep_feet))` pairs. Once **`>= 15` observations** span **`>= 5.0 m`** of depth with low residual (`<= 35 mrad`), it automatically locks `"metric_source": "PASSIVE_STADIA"`, re-enables inverse-variance ground-plane/stadia range fusion and `HEIGHT` vetoes, and saves `site_calibration.json`. Running a Walk-Test at any time overrides passive calibration.
+
+### 6.5 Night-Only Arming (Solar-Elevation Daylight Safety Gate)
+The header bar includes a **`Night Arm: ON` / `24H`** toggle (`POST /api/mode` with `{"night_only_arm": true|false}`) and live solar-elevation status:
+* **Daytime (`Night Arm: ON`):** Displays `Sun +XX.X° · Safe until ~H:MM PM`. If left in `ARMED`, the badge shows **`ARMED (NIGHT SCHEDULE)`** (amber) — tracking remains active, but live solenoid firing (`T 1`) is locked out until dusk.
+* **Nighttime (`Night Arm: ON`):** Displays `Sun -X.X° · Live until ~H:MM AM` when `ARMED`, or `Night window until ~H:MM AM` when in `OFF`/`TRACK`/`1-SHOT`.
+* **Fail-Safe Lockout:** If site coordinates or NTP clock sync are unavailable (`Locating (safe)` / `Clock unsynced (safe)`), live firing stays locked out until resolved (or switched to `24H`).
+
+### 6.6 Automatic Pre-Move Visual Home Re-Zeroing
+No manual home-snapshot button is required. Whenever the turret departs `(0, 0)` in `ON`/`CALIBRATE`/`ARMED`, `VisualHomeRezeroManager` grabs the immediately preceding stationary frame from `LoresFrameRing`. Upon returning to `(0, 0)` and settling (`0.40 s`), it verifies alignment across the full vertical scene (masking only the right-side barrel):
+* Drift `> 3.0 mrad` (with `corr >= 0.65` and within `±350 mrad` pan / `±175 mrad` tilt) automatically triggers up to `2` corrective `P` nudges followed by ESP32 `H` (`HOME_ZERO`) and logs/displays `HOME RE-ZEROED`.
+* Sub-threshold returns (`1.5–3.0 mrad`) retain the anchor for up to `10 min` so small slips cannot accumulate over repeated engagements.
+* Inspect `home_rezero` in `/api/health` (`state`, `total_verifications`, `total_corrections`, `last_corr_pan_mrad`, `last_corr_tilt_mrad`, `last_result`) to monitor mechanical repeatability over time.
 
 ---
 
@@ -371,7 +396,7 @@ journalctl -u bombardeer -f
   * **`WILDLIFE` (Hailo-8 NPU):** Low host CPU (`~15–35%` Irix / `< 10%` total) because neural inference runs on the Hailo-8 PCIe module.
   * **`ARUCO` (CPU):** Runs OpenCV `detectMarkers()` synchronously on `1280×720` frames across `VisionMain`'s `[0, 1, 2]` core pool (`~19 FPS`, `~190%` Irix / `~48%` total CPU on high-texture outdoor scenes while leaving Core 3 dedicated to `MotionServo` and `TurretSerial`). Switch back to `WILDLIFE` when finished with ArUco bench calibration.
 
-### 8.2 `bombardeer_pkg/hardware/` (`vision_pipeline.py`, `serial_link.py`, `recorder.py`)
+### 8.2 `bombardeer_pkg/hardware/` (`vision_pipeline.py`, `lores_ring.py`, `serial_link.py`, `recorder.py`)
 * **Camera & DMA Buffers:** If `Picamera2` fails to switch between `DUSK_3MP` and `DAY_12MP`, check `journalctl` for `[CAMERA]`. `VisionMain` waits until `wildlife_detector.is_idle()` and `not site_calibration.is_motion_owned()`, fences stale NPU results with `discard_older_than()`, copies native ROIs into `roi_scratch` inside `MappedArray`, and calls `gc.collect()` before `picam2.configure()`.
 * **NoIR Pink/Magenta Foliage Tint:** The IMX708 Wide NoIR lacks an IR-cut filter; sunlit grass and pine needles reflect near-infrared light strongly and appear pink/magenta in daylight HDR mode. This is normal and expected.
 * **ESP32 Serial Link:** Confirm `"serial_connected": true` and incrementing `"serial_rx_count"` (`~20 Hz`) in `/api/health`. Verify the CP2102 adapter appears under `/dev/serial/by-id/`.
@@ -379,13 +404,13 @@ journalctl -u bombardeer -f
 
 ### 8.3 `bombardeer_pkg/perception/` (`aruco.py`, `hailo_detector.py`, `hailo_worker.py`, `tiling.py`, `mdv6_decoder.py`)
 * **Hailo Subprocess Health:** Confirm `"hailo_available": true` and `"npu_restarts": 0` in `/api/health`. In `DAY_12MP`, `SCAN-12MP` runs at `~2.4–4.0 Hz` (`~342 ms` per 3-pass sweep) with strict single-in-flight job gating; in `DUSK_3MP`, `SCAN-3MP` runs at `~7.4–9.0 Hz` (`~110 ms`).
-* **Timestamp-Matched Audit Snapshots:** `ACQUIRE_*.jpg`, `VETO_*.jpg`, and `VETO_ACTIVE_*.jpg` in `recordings/debug_snapshots/` pull the exact `1280×720` `lores` frame matching `eff_capture_mono` from `npu_lores_history` (`maxlen=12`), so bounding boxes align squarely on moving vehicles and deer without NPU latency lag.
+* **Timestamp-Matched Audit Snapshots:** `ACQUIRE_*.jpg`, `VETO_*.jpg`, and `VETO_ACTIVE_*.jpg` in `recordings/debug_snapshots/` pull the exact `1280×720` `lores` frame matching `eff_capture_mono` from the unified `LoresFrameRing`, so bounding boxes align squarely on moving vehicles and deer without NPU latency lag (in both `WILDLIFE` and `ARUCO` modes).
 * **False Positives vs. Missed Detections:**
   * Static tree-trunk or background false locks: adjust `wildlife.conf_thresh` (default `0.65`) or `control.confirmation_frames` in `config.yaml`.
   * Tall bucks or slight slope variance rejected by `REJ:HEIGHT`: run **`Walk Cal (5'9")`** to lock exact site height/slope, and confirm `wildlife.max_animal_height_m` (default `1.85 m` / `6'1"` for mature Western Virginia white-tailed bucks head-up with antlers) in `config.yaml`.
   * **Scene-Wide Safety Veto & Fixed Barrel Mask:** Any non-barrel `PERSON` (`>= 0.48`) or `VEHICLE` (`>= 0.35`) anywhere in the frame rejects all animal detections in that sweep (`SCENE_VETO`) and aborts active locks (`TRIGGER 0`). False detections on the rigidly mounted upper-right barrel and receiver shroud are suppressed pre-NMS by `MDV6Decoder1280`'s `1280×720` barrel exclusion mask (`>= 55%` overlap), while real people walking beneath the barrel still veto immediately. If flickering `VETO:PERSON` boxes ever appear on distant tree trunks, adjust `wildlife.person_veto_thresh` conservatively.
 
-### 8.4 `bombardeer_pkg/control/` (`ballistics.py`, `kalman.py`, `site_calibration.py`, `motion_servo.py`)
+### 8.4 `bombardeer_pkg/control/` (`ballistics.py`, `daylight_gate.py`, `home_rezero.py`, `kalman.py`, `site_calibration.py`, `motion_servo.py`)
 * **Horizon & Far-Edge Alignment:** On the live OpenCV HUD, the teal dashed line shows the metric ground-plane horizon and the gold dashed line shows the perspective-computed `6'0"` far-edge deer head line (both roll-compensated). Enable **`Verify Grid`** in the Web UI to inspect all three lines (`FAR DEER HEAD 6'0"`, `METRIC HORIZON`, `FAR GROUND EDGE`) plus projected `5m–40m` range lines and height brackets. If misaligned after relocating, click **`Reset`** or **`Boot Sweep`** + **`Walk Cal (5'9")`**.
 * **Tracking Oscillation, Grazing Bounce & Multi-Deer Slingshot Protection:** Damped-velocity Kalman coasting (`0.35 s+` pan hold / `0.12 s` tilt hold with exponential decay in both `update_measurement()` and `predict_state()`), a `180 mrad/s` sustained tilt velocity ceiling, range-consistent elliptical target association, a `10.0 mrad` enter / `4.0 mrad` exit tilt deadband hysteresis (`control.tilt_velocity_deadband_mrad`), and range-specific site-calibrated elevation clamping prevent grazing tilt chatter, cross-yard multi-deer swaps, and blind coasting into eaves or hard stops. If wobble ever reappears, inspect `journalctl -u bombardeer.service` for `Err:` vs `Cmd:V(...)` and verify ESP32 serial telemetry arrives smoothly without bursts.
 * **Elevation Point-of-Impact Trim:** If 1-SHOT `CALIBRATE` impacts consistently high or low at measured range, adjust `optics.tilt_calibration_trim_mrad` (default `-8.3 mrad`) in `config.yaml`.

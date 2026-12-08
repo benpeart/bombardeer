@@ -351,6 +351,13 @@ def motion_servoing_worker(cfg: BombardeerConfig, state: SystemState):
                     kf.reset()
                     log.info(f"[{mode}] Target horizon expired (>{effective_coast_horizon:.1f}s). Standing by.")
 
+                if state.home_rezero.is_motion_owned():
+                    is_homing = False
+                    sleep_time = ctrl.motion_loop_interval_sec - (time.monotonic() - loop_start)
+                    if sleep_time > 0.001:
+                        state.shutdown_event.wait(timeout=sleep_time)
+                    continue
+
                 idle_duration = now - last_target_mono
                 if idle_duration >= ctrl.home_timeout_sec:
                     off_home = (abs(current_pan) > 2 or abs(current_tilt) > 2)

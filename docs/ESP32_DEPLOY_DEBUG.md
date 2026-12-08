@@ -71,6 +71,14 @@ Before connecting the ESP32 to the Raspberry Pi service, verify all motion and t
 
 ---
 
+### 3.1 Automated & Manual Pan Drift Verification
+After flashing firmware or adjusting belts/pulleys, verify zero pan step-loss across bidirectional `P()` slews using the test scripts in `tools/`:
+
+* **Serial + Physical Mark Test (`tools/test_pan_drift.py`):** Runs repeated `P(±750, tilt)` -> `P(0, 0)` cycles and reports slew time and peak pan velocity (`~900–1,004 mrad/s`). See [`tools/test_pan_drift.md`](tools/test_pan_drift.md).
+* **Camera-Verified Automated Test (`tools/test_pan_drift_auto.py`):** Uses `Picamera2` and sub-pixel OpenCV template matching on the Pi 5 to measure return-to-home drift in pixels and milliradians (`PASS <= 3.0 px`). See [`tools/test_pan_drift_auto.md`](tools/test_pan_drift_auto.md).
+
+---
+
 ## 4. Pairing the Xbox Series X/S Controller
 
 1. Power on the ESP32 (`xboxController.begin()` starts active BLE scanning automatically).
@@ -93,3 +101,4 @@ Before connecting the ESP32 to the Raspberry Pi service, verify all motion and t
 | **ESP32 reboots every time `bombardeer.service` restarts** | Custom serial adapter asserting `DTR`/`RTS` or older kernel `HUPCL` behavior | Confirm CP2102 adapter is used and verify `turret_serial_worker()` in `bombardeer_pkg/hardware/serial_link.py` is up to date. |
 | **Xbox controller connects then immediately disconnects** | Outdated Xbox controller firmware (BLE pairing incompatibility) | Update the Xbox Series X/S controller firmware via the Xbox Accessories app on Windows/Xbox, then re-pair. |
 | **Solenoid stays energized or fails to fire** | Missing `10 kΩ` gate pull-down resistor on `GPIO 13` or reversed `1N5408` flyback diode | Verify `GPIO 13` reads `0V` at idle, check `1N5408` cathode stripe faces `+24V`, and test with `T 1` / `T 0`. |
+| **Pan stops short or loses steps during fast `P()` slews** | Loose motor pulley grub screw, belt slip, cold-weather cable drag, `VM` supply sag, or overly aggressive ramp | Check pulley set screws on the D-shaft flat and belt tension; verify `24V` `VM` stays `> 23.5V` under load; confirm `main.cpp` uses `PAN_RUN_MA = 1400`, `PAN_STEPPER_ACCELERATION = 6000`, `PAN_STEPPER_MAXSPEEDHZ = 3400`, and `TPWMTHRS(1200)`, then validate with `tools/test_pan_drift_auto.py`. |

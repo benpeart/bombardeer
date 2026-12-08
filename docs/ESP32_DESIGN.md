@@ -20,10 +20,10 @@ At boot (`setup()`), `SHARED_ENABLE_PIN` (`GPIO 19`) is held `HIGH` (drivers dis
 
 | Setting | Pan Axis (`Addr 0b00`) | Tilt Axis (`Addr 0b01`) | Rationale |
 | :--- | :---: | :---: | :--- |
-| **Active RMS Current (`irun`)** | `1,200 mA` | `1,100 mA` | High dynamic torque for rapid snaps without thermal saturation |
-| **Standstill Hold Multiplier** | `0.75×` (`~885 mA`) | `0.15×` (`~165 mA`) | Pan resists outdoor wind gusts; `50:1` tilt worm gear is self-locking |
+| **Active RMS Current (`irun`)** | `1,400 mA` | `1,100 mA` | Rated RMS torque for `2.0 A` peak `17HS19-2004S1` without thermal saturation |
+| **Standstill Hold Multiplier** | `0.45×` (`~630 mA`) | `0.15×` (`~165 mA`) | Pan resists outdoor wind gusts; `50:1` tilt worm gear is self-locking |
 | **Microstepping** | `1/16` -> `1/256` (`intpol=true`) | `1/16` -> `1/256` (`intpol=true`) | Matches `3,200 steps/rev` pulse math with smooth `256×` interpolation |
-| **Chopper Mode (`TPWMTHRS=200`)** | Hybrid StealthChop / SpreadCycle | Hybrid StealthChop / SpreadCycle | Dead-silent StealthChop at low tracking speeds; SpreadCycle above `~3,000 Hz` |
+| **Chopper Mode (`TPWMTHRS=1200`)** | Hybrid StealthChop / SpreadCycle | Hybrid StealthChop / SpreadCycle | Silent StealthChop at standstill/slow tracking; early SpreadCycle handoff at `~625 Hz` (`~185 mrad/s` pan, `~25 mrad/s` tilt) |
 | **Powerdown Timing** | `iholddelay=4`, `TPOWERDOWN=128` | `iholddelay=4`, `TPOWERDOWN=128` | Smoothly reduces coil current `~2.8 s` after motion stops |
 
 * **Deterministic Read-Back Check:** `initTMC2209()` reads back `mstep_reg_select()`, `!I_scale_analog()`, and `microsteps()` over UART, returning `false` if any register failed to latch.
@@ -37,16 +37,17 @@ At boot (`setup()`), `SHARED_ENABLE_PIN` (`GPIO 19`) is held `HIGH` (drivers dis
 
 | Parameter | Pan Axis | Tilt Axis | Notes |
 | :--- | :---: | :---: | :--- |
-| **Max Speed (`MAXSPEEDHZ`)** | `11,600 Hz` (`~3,425 mrad/s`) | `14,800 Hz` (`~580 mrad/s`) | Benchmarked `80%` ceiling (Pi velocity loop caps to `±850` / `±300 mrad/s`) |
+| **Max Speed (`MAXSPEEDHZ`)** | `3,400 Hz` (`~1,004 mrad/s`, `~64 RPM`) | `14,800 Hz` (`~581 mrad/s`) | Tuned for zero pan step-loss with `15%` headroom above Pi's `±850 mrad/s` velocity cap |
 | **Min Speed (`MINSPEEDHZ`)** | `15 Hz` (`~4.4 mrad/s`) | `15 Hz` (`~0.59 mrad/s`) | Below threshold -> clean `stopMove()` |
-| **Acceleration** | `13,500 steps/s²` | `50,000 steps/s²` | Trapezoidal velocity profile |
+| **Acceleration** | `6,000 steps/s²` (`~1,772 mrad/s²`) | `50,000 steps/s²` | Reduced pan inertial torque for cold-weather margin; trapezoidal profile |
 | **Software Travel Limits** | `±180.0°` (`±3,141 mrad`) | `±22.5°` (`±392 mrad`) | Enforced in both `P` and `V` modes |
 
 ### 3.2 Dual-Mode Actuation
-* **Absolute Waypoint Mode (`commandAbsolutePositionMrad()` — `P` command):** Sets `currentMotionMode = MODE_POSITION`, programs `MAXSPEEDHZ`, clamps target steps to `[MIN_STEPS, MAX_STEPS]`, and issues `stepper->moveTo(targetSteps)`. Used for large ballistic slews, auto-homing, and the Raspberry Pi's 7-stop daylight site calibration sweep.
+* **Absolute Waypoint Mode (`commandAbsolutePositionMrad()` — `P` command):** Sets `currentMotionMode = MODE_POSITION`, programs `MAXSPEEDHZ`, clamps target steps to `[MIN_STEPS, MAX_STEPS]`, and issues `stepper->moveTo(targetSteps)`. Used for large ballistic slews, auto-homing, visual home re-zero nudges, and the Raspberry Pi's 7-stop daylight site calibration sweep.
 * **Continuous Velocity Slew Mode (`applyVelocityActuation()` — `V` command):** Runs every `loop()` iteration when `currentMotionMode == MODE_VELOCITY`:
   * Zeroes commanded speed immediately if the axis has reached or exceeded `MIN_STEPS` / `MAX_STEPS` in the direction of travel.
   * Applies a **`40 Hz` speed hysteresis** (`VELOCITY_SPEED_HYSTERESIS_HZ`) on upward speed ramps (while allowing immediate downward deceleration or direction reversals) so `FastAccelStepper` ramp planning is never thrashed by minor 1–2 Hz quantization jitter.
+  * Checks `activeDir != 0 || stepper->isRunning()` whenever requested speed falls below `MINSPEEDHZ`, ensuring a `V 0 0` arriving during an in-flight `P` move cleanly calls `stopMove()` instead of letting the old position target finish.
 
 ---
 
