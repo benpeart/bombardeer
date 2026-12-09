@@ -23,6 +23,9 @@
 #include <errno.h>
 #include <inttypes.h>
 #include "debug.h"
+#include <esp_system.h>
+#include <Update.h>
+#include "soc/rtc_cntl_reg.h"
 
 // ============================================================================
 // ESP32 Pin Assignments
@@ -655,6 +658,98 @@ void applyVelocityActuation()
     }
 }
 
+
+// ============================================================================
+// Serial OTA Firmware Update (replaces download-mode entry)
+// ============================================================================
+// The classic ESP32 ROM ignores every software "force download boot" request, so
+// firmware is updated by the running app instead, over the same USB serial link:
+//
+//   host -> "U <size> <md5hex>\n"        app -> "U READY\n"  (or "U ERR <why>\n")
+//   host -> <=1024 raw bytes              app -> "U ACK <total>\n"  (per chunk)
+//   ... until <size> bytes are received   app -> "U OK\n", then reboots into new image
+//
+// The image is written to the idle OTA slot and only activated if the MD5 matches,
+// so a failed or interrupted transfer leaves the current firmware running.
+
+static void serialOtaUpdate(size_t imageSize, const char *md5Hex)
+{
+    // Safe state first: nothing may move or fire while flash is being written.
+    currentMotionMode = MODE_VELOCITY;
+    commandedPanSpeed = 0;
+    commandedTiltSpeed = 0;
+    activePanDir = 0;
+    activeTiltDir = 0;
+    appliedPanSpeed = 0;
+    appliedTiltSpeed = 0;
+    autoFireRequested = false;
+    digitalWrite(PIN_SOLENOID, LOW);
+    solenoidState = SOLENOID_IDLE;
+    if (panStepper)
+        panStepper->forceStop();
+    if (tiltStepper)
+        tiltStepper->forceStop();
+    digitalWrite(SHARED_ENABLE_PIN, HIGH);
+
+    if (imageSize == 0 || !Update.begin(imageSize, U_FLASH))
+    {
+        Serial.printf("U ERR begin %s\n", Update.errorString());
+        return;
+    }
+    if (md5Hex && strlen(md5Hex) == 32)
+        Update.setMD5(md5Hex);
+
+    Serial.print("U READY\n");
+    Serial.flush();
+
+    static uint8_t chunk[1024];
+    size_t received = 0;
+    unsigned long lastRx = millis();
+    while (received < imageSize)
+    {
+        size_t want = imageSize - received;
+        if (want > sizeof(chunk))
+            want = sizeof(chunk);
+        size_t got = 0;
+        while (got < want)
+        {
+            int avail = Serial.available();
+            if (avail <= 0)
+            {
+                if (millis() - lastRx > 5000)
+                {
+                    Update.abort();
+                    Serial.print("U ERR timeout\n");
+                    return;
+                }
+                delay(1);
+                continue;
+            }
+            size_t n = Serial.readBytes(chunk + got, min((size_t)avail, want - got));
+            got += n;
+            lastRx = millis();
+        }
+        if (Update.write(chunk, got) != got)
+        {
+            Serial.printf("U ERR write %s\n", Update.errorString());
+            Update.abort();
+            return;
+        }
+        received += got;
+        Serial.printf("U ACK %u\n", (unsigned)received);
+    }
+
+    if (!Update.end(true)) // true = verify MD5 / commit even if size mismatch handled above
+    {
+        Serial.printf("U ERR end %s\n", Update.errorString());
+        return;
+    }
+    Serial.print("U OK\n");
+    Serial.flush();
+    delay(100);
+    ESP.restart();
+}
+
 // ============================================================================
 // Non-Blocking High-Speed Serial Protocol Parser
 // ============================================================================
@@ -879,6 +974,17 @@ void processSerialCommands()
                         // Echo: Y <pi_timestamp_sent> <esp32_now_ms>
                         Serial.printf("Y %lu %lu\n", piStamp, millis());
                     }
+                    break;
+                }
+
+                case 'U': // Serial OTA: "U <size> <md5hex>" then raw image bytes
+                {
+                    unsigned long size = 0;
+                    char md5[40] = {0};
+                    if (sscanf(rxBuffer, "U %lu %32s", &size, md5) >= 1)
+                        serialOtaUpdate(size, md5);
+                    else
+                        Serial.print("U ERR syntax\n");
                     break;
                 }
 

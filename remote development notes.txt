@@ -5,7 +5,7 @@ python -m pytest
 
 ; Deploy all files to RPI
 find bombardeer_pkg tests -name __pycache__ -exec rm -rf {} +
-scp -rp -P 22022 bombardeer.py config.yaml pytest.ini bombardeer_pkg static tests ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/
+scp -rp -P 22022 bombardeer.py config.yaml pytest.ini bombardeer_pkg static tests tools ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/
 
 ; Run on RPI
 cd ~/bombardeer
@@ -14,11 +14,21 @@ python -m compileall -q bombardeer_pkg
 python -m pytest
 sudo systemctl restart bombardeer.service
 
+; To update the ESP32 Flash
+cd ~/bombardeer
+scp -P 22022 rpi\tools\flash_esp32.py ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/tools/
+scp -P 22022 .pio\build\release\firmware.bin ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/
 
-; copy Images from Bombardeer to PC
+; Run on RPI
+sudo systemctl stop bombardeer.service
+python ~/bombardeer/tools/flash_esp32.py ~/bombardeer/firmware.bin --verify
+sudo systemctl start bombardeer.service
+
+
+; copy video and debug images from Bombardeer to PC
 cd \src\bombardeer\
-scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/*20261201* recordings/
-scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/debug_snapshots/*20261201* recordings/debug_snapshots/
+scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/*20261208* recordings/
+scp -rp -P 22022 ben@bombardeer.dpeartfamily.duckdns.org:~/bombardeer/recordings/debug_snapshots/*20261208* recordings/debug_snapshots/
 
 
 
