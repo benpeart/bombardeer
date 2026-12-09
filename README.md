@@ -88,8 +88,6 @@ bombardeer/
 | [`docs/RPI_DESIGN.md`](docs/RPI_DESIGN.md) | Pi 5 multi-core architecture, `LoresFrameRing`, Kalman filter, exact quadratic-drag ballistics, Shoot & Walk cal, home re-zero & daylight gate |
 | [`docs/RPI_DEPLOY_DEBUG.md`](docs/RPI_DEPLOY_DEBUG.md) | Pi 5 OS/PCIe Gen 3/HailoRT setup, deployment, Shoot & Walk / Walk Cal / Pin Range runbooks, Verify Grid & troubleshooting |
 | [`docs/WILDLIFE_PERCEPTION.md`](docs/WILDLIFE_PERCEPTION.md) | PiSP `12 MP`/`3 MP` pipeline, Hailo-8 single-in-flight IPC, horizon-anchored tile packing & 5-gate safety veto funnel |
-| [`tools/test_pan_drift.md`](tools/test_pan_drift.md) | Manual serial round-trip pan slew repeatability test (`tools/test_pan_drift.py`) |
-| [`tools/test_pan_drift_auto.md`](tools/test_pan_drift_auto.md) | Automated camera-verified sub-pixel pan drift test (`tools/test_pan_drift_auto.py`) |
 
 ---
 

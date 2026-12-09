@@ -136,10 +136,6 @@
         .btn-hero-mark { background: #238636; color: #fff; }
         .btn-hero-wait { background: #30363d; color: #c9d1d9; }
 
-        .rounds-select {
-            background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 8px;
-            padding: 0 10px; font-size: 0.80rem; font-weight: 700; min-height: 48px;
-        }
         .wizard-footer { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
         .shot-chips { display: flex; gap: 6px; flex-wrap: wrap; }
         .shot-chip {
@@ -363,16 +359,12 @@
         </div>
         <div class="impact-action-row">
             <button id="btnImpactHero" class="btn-hero btn-hero-wait" onclick="handleImpactHeroClick()" disabled>AIMING...</button>
-            <select id="impactRounds" class="rounds-select" title="Rounds per elevation stop">
-                <option value="1" selected>1 rd</option>
-                <option value="2">2 rds</option>
-                <option value="3">3 rds</option>
-            </select>
         </div>
         <div id="impactShotChips" class="shot-chips"></div>
         <div class="wizard-footer">
             <span id="impactWalkMeta" class="tools-summary">Walk pts: 0 · Span: 0.0 m</span>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button id="btnImpactRefire" class="btn-site btn-accent" style="display:none;" onclick="postSiteCal({action:'ballistic_refire'})">Fire Again</button>
                 <button class="btn-site" onclick="postSiteCal({action:'ballistic_skip'})">Skip Angle</button>
                 <button id="btnImpactFinish" class="btn-site btn-success" onclick="postSiteCal({action:'ballistic_finish'})" disabled>Finish &amp; Solve</button>
                 <button class="btn-site btn-danger" onclick="cancelSiteCalibration()">Cancel</button>
@@ -755,8 +747,7 @@ function refreshImpactHeroBtn() {
 }
 function handleImpactHeroClick() {
     if (lastBalState === "READY_TO_FIRE") {
-        const rds = parseInt(document.getElementById("impactRounds").value, 10) || 1;
-        postSiteCal({ action: "ballistic_fire", rounds: rds });
+        postSiteCal({ action: "ballistic_fire" });
     } else if (lastBalState === "WALK_TO_IMPACT") {
         const payload = { action: "ballistic_mark" };
         const rm = getEnteredImpactRangeMeters();
@@ -873,18 +864,20 @@ function updateSiteCalUI(d) {
     if (bcal.active) {
         const stepNum = Math.min((bcal.step_index || 0) + 1, bcal.total_steps || 4);
         const curAng = bcal.current_angle_mrad != null ? `${bcal.current_angle_mrad >= 0 ? "+" : ""}${bcal.current_angle_mrad} mrad` : "--";
-        document.getElementById("impactTitle").textContent = `Shoot & Walk · Shot ${stepNum}/${bcal.total_steps || 4} (${curAng})`;
+        const tgtTag = bcal.current_target_range_m != null ? ` · ~${(bcal.current_target_range_m / 0.9144).toFixed(0)} yd` : "";
+        document.getElementById("impactTitle").textContent = `Shoot & Walk · Shot ${stepNum}/${bcal.total_steps || 4} (${curAng}${tgtTag})`;
 
         const sp = document.getElementById("impactSafetyPill");
         const hero = document.getElementById("btnImpactHero");
-        const rdsSel = document.getElementById("impactRounds");
+        const btnRefire = document.getElementById("btnImpactRefire");
         const sub = document.getElementById("impactSub");
         sp.className = "status-pill";
         hero.className = "btn-hero";
 
-        document.getElementById("impactRangeRow").classList.toggle("visible", bcal.state === "WALK_TO_IMPACT");
+        const inWalk = (bcal.state === "WALK_TO_IMPACT");
+        document.getElementById("impactRangeRow").classList.toggle("visible", inWalk);
+        btnRefire.style.display = inWalk ? "inline-block" : "none";
         if (bcal.state === "READY_TO_FIRE") {
-            rdsSel.style.display = "block";
             if (bcal.range_clear) {
                 sp.textContent = "RANGE CLEAR"; sp.classList.add("pill-off");
                 hero.classList.add("btn-hero-fire");
@@ -898,8 +891,7 @@ function updateSiteCalUI(d) {
                 hero.disabled = true;
                 sub.textContent = "Person or vehicle detected. Step out of frame for 2 seconds to unlock firing.";
             }
-        } else if (bcal.state === "WALK_TO_IMPACT") {
-            rdsSel.style.display = "none";
+        } else if (inWalk) {
             sp.textContent = "DISARMED · WALK TO IMPACT"; sp.classList.add("pill-on");
             const enteredM = getEnteredImpactRangeMeters();
             const rdyVision = (bcal.standing_samples_ready || 0) >= 2;
@@ -914,17 +906,15 @@ function updateSiteCalUI(d) {
                 const rYd = bcal.live_person_range_m != null ? ` (~${(bcal.live_person_range_m / 0.9144).toFixed(1)} yd)` : "";
                 hero.textContent = rdyVision ? `MARK IMPACT${rYd}` : "STAND ON IMPACT (OR ENTER RANGE)";
                 sub.textContent = rdyVision
-                    ? "Standing upright detected. Optionally enter laser rangefinder distance above, then tap Mark Impact."
-                    : "Turret is disarmed and level. Walk to impact and stand upright in view (or enter measured range above).";
+                    ? "Standing upright detected. Optionally enter rangefinder distance above, tap Mark Impact, or tap Fire Again."
+                    : "Turret is disarmed and level. Walk to impact and stand upright, enter range, or tap Fire Again if you can't spot it.";
             }
             hero.disabled = !rdy;
         } else if (bcal.state === "FIRING") {
-            rdsSel.style.display = "none";
             sp.textContent = "FIRING"; sp.classList.add("pill-armed");
             hero.classList.add("btn-hero-wait"); hero.textContent = "FIRING & DISARMING..."; hero.disabled = true;
-            sub.textContent = "Discharging test round(s) and leveling camera for walkout...";
+            sub.textContent = "Discharging test round and leveling camera for walkout...";
         } else {
-            rdsSel.style.display = "none";
             sp.textContent = "AIMING"; sp.classList.add("pill-cal");
             hero.classList.add("btn-hero-wait"); hero.textContent = "AIMING TURRET..."; hero.disabled = true;
             sub.textContent = `Slewing to ${curAng}. Please wait...`;

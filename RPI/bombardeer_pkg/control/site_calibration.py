@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from bombardeer_pkg.config import BallisticsConfig, BombardeerConfig, CameraConfig, OpticsConfig
-from bombardeer_pkg.control.ballistics import fit_ballistics_2d
+from bombardeer_pkg.control.ballistics import fit_ballistics_2d, simulate_ground_impact_2d
 
 log = logging.getLogger("Bombardeer")
 
@@ -99,105 +99,232 @@ def estimate_daylight_horizon_and_roll(
     tilt_mrad: float = 0.0,
 ) -> Tuple[Optional[float], Optional[float], float, float]:
     """
-    Analyzes a canonical 1280x720 daylight frame to estimate:
-      - yard_top_y_720: top row of walkable ground / treeline base (below sky & branches)
-      - yard_top_mrad: tilt-referenced ceiling angle (so compute_horizon_y_720 matches yard_top_y_720)
-      - roll_mrad: camera roll angle (positive = horizon slopes down to the right)
-      - confidence: [0.0, 1.0] quality score (0.0 on dark/IR frames)
+    All-season, all-weather daylight horizon / far-ground-edge and camera-roll estimator.
+
+    Combines four soft physical cues across 24 vertical strips and solves a smooth
+    horizontal contour via 1D dynamic programming (Viterbi):
+      1. Bimodal / two-cluster Lab ground appearance model (handles multi-surface
+         yards like grass + gravel driveway/brick walk or sunlit + shadowed lawn
+         without bloating spread) with asymmetric L* weighting so darker woods are
+         separated while brighter sunlit far pasture stays ground.
+      2. Medium-scale (1/4 res) vertical gradient & orientation anisotropy
+         gx/(gx+gy), separating foreshortened horizontal ground (pasture, gravel,
+         cast shadows, NoIR pink grass) from vertical trunks/woods/foliage.
+      3. Snow-safe sky likelihood (suppressed when the lower yard itself is snow-bright).
+      4. Local vertical texture/luma boundary contrast bonus across the candidate edge.
     """
     h, w = frame_bgr_or_rgb.shape[:2]
     is_color = (frame_bgr_or_rgb.ndim == 3 and frame_bgr_or_rgb.shape[2] >= 3)
-    gray = cv2.cvtColor(frame_bgr_or_rgb, cv2.COLOR_BGR2GRAY) if is_color else frame_bgr_or_rgb
+    gray_u8 = cv2.cvtColor(frame_bgr_or_rgb, cv2.COLOR_BGR2GRAY) if is_color else frame_bgr_or_rgb
+    gray = gray_u8.astype(np.float32)
 
     mean_luma = float(gray.mean())
     std_luma = float(gray.std())
-    if mean_luma < 45.0 or std_luma < 18.0:
+    if mean_luma < 45.0 or std_luma < 14.0:
         return None, None, 0.0, 0.0
-
-    blur = cv2.GaussianBlur(gray, (9, 9), 0).astype(np.float32)
-    abs_gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-    abs_gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
 
     # Exclude far-right barrel zone and lower foreground mount/rail band
     x_start = int(0.05 * w)
     x_end = int(0.78 * w)
     y_min = int(0.10 * h)
     y_max = int(0.76 * h)
+    gnd_y0, gnd_y1 = int(0.58 * h), int(0.76 * h)
 
-    # Shadow-invariant ground appearance model sampled from lower walkable yard band (58%..76%):
-    # Down-weight Lab L* (0.20x) so bright sunlit NoIR grass and dark tree shadows stay in the
-    # same ground cluster while chromaticity (a*, b*) separates sky and trunks/canopy.
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+    abs_gx3 = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    abs_gy3 = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+
+    # Medium-scale (1/4 res) gradients capture tree trunks, woods, and foliage clumps
+    # while smoothing out fine grass-blade noise.
+    sw, sh = max(32, w // 4), max(24, h // 4)
+    g_small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+    gx_med = cv2.resize(np.abs(cv2.Sobel(g_small, cv2.CV_32F, 1, 0, ksize=3)), (w, h), interpolation=cv2.INTER_LINEAR)
+    gy_med = cv2.resize(np.abs(cv2.Sobel(g_small, cv2.CV_32F, 0, 1, ksize=3)), (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # 1. Two-cluster shadow/driveway-aware ground appearance model
+    is_snow_ground = False
     if is_color:
         lab = cv2.cvtColor(frame_bgr_or_rgb, cv2.COLOR_BGR2LAB).astype(np.float32)
-        g_patch = lab[int(0.58 * h):int(0.76 * h), x_start:x_end].reshape(-1, 3)
-        g_med = np.median(g_patch, axis=0)
-        g_mad = np.median(np.abs(g_patch - g_med), axis=0)
-        dl = (lab[:, :, 0] - g_med[0]) * 0.20
-        da = lab[:, :, 1] - g_med[1]
-        db = lab[:, :, 2] - g_med[2]
-        d_ground = np.sqrt(dl * dl + da * da + db * db)
-        w_mad = math.sqrt((0.20 * float(g_mad[0])) ** 2 + float(g_mad[1]) ** 2 + float(g_mad[2]) ** 2)
-        ground_dist_thresh = max(21.0, min(36.0, w_mad * 3.0))
+        g_sub = lab[gnd_y0:gnd_y1:4, x_start:x_end:4].reshape(-1, 3)
+        g_med = np.median(g_sub, axis=0)
+        g_mad = np.median(np.abs(g_sub - g_med), axis=0)
 
-        # Cool/neutral sky cue: prevents bright pink/magenta sunlit NoIR grass (R > B) from triggering SKY
+        l_p20, l_p80 = np.percentile(g_sub[:, 0], [20, 80])
+        if (l_p80 - l_p20) >= 32.0:
+            c0 = np.median(g_sub[g_sub[:, 0] <= np.median(g_sub[:, 0])], axis=0)
+            c1 = np.median(g_sub[g_sub[:, 0] > np.median(g_sub[:, 0])], axis=0)
+            m0 = np.ones(len(g_sub), dtype=bool)
+            for _ in range(5):
+                m0 = np.sum((g_sub - c0) ** 2, axis=1) <= np.sum((g_sub - c1) ** 2, axis=1)
+                if np.count_nonzero(m0) < 20 or np.count_nonzero(~m0) < 20:
+                    break
+                c0 = g_sub[m0].mean(axis=0)
+                c1 = g_sub[~m0].mean(axis=0)
+            clusters = []
+            for mask in (m0, ~m0):
+                if np.count_nonzero(mask) >= max(20, int(0.12 * len(g_sub))):
+                    pts = g_sub[mask]
+                    med_c = np.median(pts, axis=0)
+                    mad_c = np.median(np.abs(pts - med_c), axis=0)
+                    clusters.append((med_c, mad_c))
+            if not clusters:
+                clusters = [(g_med, g_mad)]
+        else:
+            clusters = [(g_med, g_mad)]
+
+        # Normalized distance to nearest ground cluster with asymmetric L* weighting:
+        # darker woods keep full adaptive weight; brighter sunlit far pasture uses gentler weight
+        # (bright sky is handled separately by p_sky).
+        norm_dists = []
+        for med_c, mad_c in clusters:
+            mad_l = float(mad_c[0])
+            w_l_dark = float(np.clip(0.55 - 0.020 * max(0.0, mad_l - 8.0), 0.22, 0.55))
+            w_l_bright = 0.22
+            raw_dl = lab[:, :, 0] - med_c[0]
+            dl = np.where(raw_dl < 0.0, raw_dl * w_l_dark, raw_dl * w_l_bright)
+            da = (lab[:, :, 1] - med_c[1]) * 1.15
+            db = (lab[:, :, 2] - med_c[2]) * 1.15
+            dc = np.sqrt(dl * dl + da * da + db * db)
+            w_mad = math.sqrt((w_l_dark * mad_l) ** 2 + (1.15 * float(mad_c[1])) ** 2 + (1.15 * float(mad_c[2])) ** 2)
+            th_c = max(16.0, min(28.0, w_mad * 2.7))
+            norm_dists.append(dc / th_c)
+        d_norm = np.min(norm_dists, axis=0)
+
+        g_chroma = math.hypot(float(g_med[1]) - 128.0, float(g_med[2]) - 128.0)
+        is_snow_ground = (float(g_med[0]) >= 180.0) and (g_chroma <= 10.0)
+
         b_ch = frame_bgr_or_rgb[:, :, 0].astype(np.float32)
         r_ch = frame_bgr_or_rgb[:, :, 2].astype(np.float32)
-        is_not_warm_grass = b_ch >= (r_ch - 4.0)
+        is_not_warm_grass = (b_ch >= (r_ch - 4.0)).astype(np.float32)
+        l_chan = lab[:, :, 0]
     else:
-        g_patch = blur[int(0.58 * h):int(0.76 * h), x_start:x_end]
-        g_med = float(np.median(g_patch))
-        g_mad = float(np.median(np.abs(g_patch - g_med)))
-        d_ground = np.abs(blur - g_med)
-        ground_dist_thresh = max(22.0, min(48.0, g_mad * 3.2))
-        is_not_warm_grass = np.ones((h, w), dtype=bool)
+        g_patch = blur[gnd_y0:gnd_y1, x_start:x_end]
+        g_med_l = float(np.median(g_patch))
+        g_mad_l = float(np.median(np.abs(g_patch - g_med_l)))
+        th_c = max(18.0, min(42.0, g_mad_l * 3.0))
+        d_norm = np.abs(blur - g_med_l) / th_c
+        is_snow_ground = g_med_l >= 185.0
+        is_not_warm_grass = np.ones((h, w), dtype=np.float32)
+        l_chan = blur
+
+    # 2. Sky reference (upper 22% of frame)
+    top_luma_ref = float(np.percentile(blur[:int(0.22 * h), x_start:x_end], 85))
+    sky_thresh = max(135.0, 0.80 * top_luma_ref)
+
+    # 3. Ground texture baselines (35th percentile avoids coarse foreground gravel blinding woods)
+    gnd_gx_med_ref = float(np.percentile(gx_med[gnd_y0:gnd_y1, x_start:x_end], 35))
+    gnd_gx3_ref = float(np.percentile(abs_gx3[gnd_y0:gnd_y1, x_start:x_end], 50))
+    gx_med_thresh = max(18.0, min(28.0, gnd_gx_med_ref * 1.85))
+    gx3_thresh = max(24.0, gnd_gx3_ref * 2.2)
 
     n_strips = 24
     strip_edges = np.linspace(x_start, x_end, n_strips + 1, dtype=int)
-    strip_y = []
+    ys = np.arange(y_min + 20, y_max - 20)
+    if ys.size < 10:
+        return None, None, 0.0, 0.0
 
-    top_luma_ref = float(np.percentile(blur[:int(0.22 * h), x_start:x_end], 85))
-    sky_thresh = max(130.0, 0.80 * top_luma_ref)
-
-    ground_gx_ref = float(np.median(abs_gx[int(0.60 * h):int(0.76 * h), x_start:x_end]))
-    canopy_gx_thresh = max(25.0, ground_gx_ref * 2.2)
-    kernel = np.ones(17, dtype=np.float32) / 17.0
+    kernel = np.ones(15, dtype=np.float32) / 15.0
+    strip_scores = np.zeros((n_strips, ys.size), dtype=np.float32)
+    valid_strips = []
 
     for i in range(n_strips):
         xs, xe = int(strip_edges[i]), int(strip_edges[i + 1])
         if xe <= xs:
             continue
+
         col_luma = blur[:, xs:xe].mean(axis=1)
-        col_cool = is_not_warm_grass[:, xs:xe].mean(axis=1) >= 0.5
-        col_gx = np.convolve(abs_gx[:, xs:xe].mean(axis=1), kernel, mode="same")
-        col_gy = np.convolve(abs_gy[:, xs:xe].mean(axis=1), kernel, mode="same")
-        col_dg = np.convolve(d_ground[:, xs:xe].mean(axis=1), kernel, mode="same")
+        col_cool = is_not_warm_grass[:, xs:xe].mean(axis=1)
+        col_dn = np.convolve(d_norm[:, xs:xe].mean(axis=1), kernel, mode="same")
+        col_gx3 = np.convolve(abs_gx3[:, xs:xe].mean(axis=1), kernel, mode="same")
+        col_gy3 = np.convolve(abs_gy3[:, xs:xe].mean(axis=1), kernel, mode="same")
+        col_gxm = np.convolve(gx_med[:, xs:xe].mean(axis=1), kernel, mode="same")
+        col_gym = np.convolve(gy_med[:, xs:xe].mean(axis=1), kernel, mode="same")
+        col_l = np.convolve(l_chan[:, xs:xe].mean(axis=1), kernel, mode="same")
 
-        is_sky = (col_luma >= sky_thresh) & col_cool
-        is_canopy_tex = (col_gx >= canopy_gx_thresh) | (
-            (col_gx >= 24.0) & (col_gx >= 0.68 * np.maximum(col_gy, 1.0))
+        if is_snow_ground:
+            p_sky = np.zeros(h, dtype=np.float32)
+        else:
+            p_sky = (
+                np.clip((col_luma - (sky_thresh - 12.0)) / 24.0, 0.0, 1.0)
+                * np.clip((col_cool - 0.35) / 0.30, 0.0, 1.0)
+            )
+
+        aniso_m = col_gxm / (col_gxm + col_gym + 1e-3)
+
+        # Temper appearance penalty on strongly horizontal foreshortened ground (far pastures/fields)
+        horiz_discount = np.clip((aniso_m - 0.24) / 0.14, 0.55, 1.0)
+        p_app = np.clip((col_dn - 0.80) / 0.55, 0.0, 1.0) * horiz_discount
+
+        # Vertical / isotropic structure cues (trunks, woods, evergreens, buildings vs ground)
+        p_vert_tex = (
+            np.clip((col_gxm - (0.75 * gx_med_thresh)) / max(7.0, 0.60 * gx_med_thresh), 0.0, 1.0)
+            * np.clip((aniso_m - 0.34) / 0.12, 0.0, 1.0)
         )
-        is_diff_color = col_dg >= ground_dist_thresh
+        p_vert_dom = (
+            np.clip((aniso_m - 0.42) / 0.10, 0.0, 1.0)
+            * np.clip((col_gxm - 14.0) / 8.0, 0.0, 1.0)
+        )
+        p_tex_fine = (
+            np.clip((col_gx3 - (0.80 * gx3_thresh)) / max(10.0, 0.70 * gx3_thresh), 0.0, 1.0)
+            * np.clip((col_gx3 / np.maximum(col_gy3, 1.0) - 0.55) / 0.25, 0.0, 1.0)
+        )
+        p_struct = np.maximum(np.maximum(p_vert_tex, p_vert_dom), p_tex_fine)
+        p_non_gnd = np.maximum(p_sky, np.maximum(p_app, p_struct))
 
-        is_non_ground = (is_sky | is_canopy_tex | is_diff_color).astype(np.float32)
-        cs = np.concatenate([[0.0], np.cumsum(is_non_ground)])
-        ys = np.arange(y_min + 20, y_max - 20)
-        if ys.size == 0:
-            continue
-        above_non_ground = cs[ys] - cs[y_min]
-        below_ground = (y_max - ys) - (cs[y_max] - cs[ys])
-        best_y = int(ys[int(np.argmax(above_non_ground + below_ground))])
-        # Reject degenerate strip transitions pinned to the extreme top or bottom margins
-        if best_y <= (y_min + 24) or best_y >= (y_max - 24):
-            continue
-        strip_y.append(float(best_y))
+        cs = np.concatenate([[0.0], np.cumsum(p_non_gnd)])
+        above_ng = cs[ys] - cs[y_min]
+        below_g = (y_max - ys) - (cs[y_max] - cs[ys])
+        region_score = (above_ng + below_g) / float(max(1, y_max - y_min))
 
-    if len(strip_y) < 4:
+        win = 20
+        l_above = np.array([col_l[max(0, y - win):y].mean() for y in ys], dtype=np.float32)
+        l_below = np.array([col_l[y:min(h, y + win)].mean() for y in ys], dtype=np.float32)
+        gxm_above = np.array([col_gxm[max(0, y - win):y].mean() for y in ys], dtype=np.float32)
+        gxm_below = np.array([col_gxm[y:min(h, y + win)].mean() for y in ys], dtype=np.float32)
+        step_l = np.clip(np.abs(l_below - l_above) / 60.0, 0.0, 1.0)
+        step_tex = np.clip((gxm_above - gxm_below) / 25.0, 0.0, 1.0)
+        edge_bonus = 0.03 * step_l + 0.06 * step_tex
+
+        strip_scores[i] = region_score + edge_bonus
+        valid_strips.append(i)
+
+    if len(valid_strips) < 4:
         return None, None, 0.0, 0.0
 
-    arr_y = np.asarray(strip_y, dtype=np.float64)
-    med_y = float(np.median(arr_y))
-    mad_y = float(np.median(np.abs(arr_y - med_y)))
-    inliers = arr_y[np.abs(arr_y - med_y) <= max(25.0, 2.5 * mad_y)]
+    # 4. 1D Dynamic Programming (Viterbi) across strips for a smooth continuous ground edge
+    n_y = ys.size
+    dp = np.full((len(valid_strips), n_y), -1e9, dtype=np.float32)
+    backptr = np.zeros((len(valid_strips), n_y), dtype=np.int32)
+    dp[0] = strip_scores[valid_strips[0]]
+
+    max_step_px = 18
+    smooth_lambda = 0.0025
+
+    for k in range(1, len(valid_strips)):
+        sc = strip_scores[valid_strips[k]]
+        prev = dp[k - 1]
+        for j in range(n_y):
+            j0 = max(0, j - max_step_px)
+            j1 = min(n_y, j + max_step_px + 1)
+            offsets = np.abs(np.arange(j0, j1) - j).astype(np.float32)
+            cand = prev[j0:j1] - smooth_lambda * offsets
+            best_rel = int(np.argmax(cand))
+            dp[k, j] = sc[j] + cand[best_rel]
+            backptr[k, j] = j0 + best_rel
+
+    path_idx = np.zeros(len(valid_strips), dtype=np.int32)
+    path_idx[-1] = int(np.argmax(dp[-1]))
+    for k in range(len(valid_strips) - 2, -1, -1):
+        path_idx[k] = backptr[k + 1, path_idx[k + 1]]
+
+    contour_y = ys[path_idx].astype(np.float64)
+    inner = contour_y[(contour_y > (y_min + 24)) & (contour_y < (y_max - 24))]
+    if inner.size < 4:
+        return None, None, 0.0, 0.0
+
+    med_y = float(np.median(inner))
+    mad_y = float(np.median(np.abs(inner - med_y)))
+    inliers = inner[np.abs(inner - med_y) <= max(25.0, 2.5 * mad_y)]
     yard_top_y = float(np.median(inliers)) if inliers.size >= 4 else med_y
 
     # Scale to canonical 1280x720 if frame height differs
@@ -206,7 +333,7 @@ def estimate_daylight_horizon_and_roll(
     yard_top_mrad = float(np.clip(opt_dep_mrad - float(tilt_mrad), -320.0, 320.0))
 
     # --- Camera Roll Estimation from Smooth Near-Vertical Edges (trunks, posts, corners) ---
-    roll_roi = cv2.GaussianBlur(gray[int(0.12 * h):int(0.72 * h), x_start:x_end], (5, 5), 1.2)
+    roll_roi = cv2.GaussianBlur(gray_u8[int(0.12 * h):int(0.72 * h), x_start:x_end], (5, 5), 1.2)
     rgx = cv2.Sobel(roll_roi, cv2.CV_32F, 1, 0, ksize=5)
     rgy = cv2.Sobel(roll_roi, cv2.CV_32F, 0, 1, ksize=5)
     rmag = np.hypot(rgx, rgy)
@@ -344,6 +471,51 @@ def _interpolate_pan_profile(profile: Dict[str, float], pan_mrad: float) -> Opti
     return pts[-1][1]
 
 
+
+def solve_tilt_for_ground_range_mrad(
+    target_range_m: float,
+    v0_m_s: float,
+    drag_k: float,
+    tilt_trim_mrad: float,
+    camera_mount_height_m: float,
+    ground_slope_mrad: float,
+    gravity_m_s2: float = 9.81,
+    tilt_min_mrad: int = -420,
+    tilt_max_mrad: int = 400,
+) -> int:
+    """
+    Solves commanded turret tilt (mrad) so a projectile launched from
+    camera_mount_height_m over ground_slope_mrad impacts at slant distance
+    target_range_m. Uses 1D bisection over launch elevation in [-550, +350] mrad.
+    """
+    h_cam = max(0.35, float(camera_mount_height_m))
+    slope_rad = float(ground_slope_mrad) / 1000.0
+    target_r = max(3.0, float(target_range_m))
+
+    def _impact_r(launch_rad: float) -> float:
+        x_p, y_p, _ = simulate_ground_impact_2d(
+            v0_m_s, drag_k, launch_rad, h_cam, slope_rad, gravity_m_s2=gravity_m_s2, dt=0.004
+        )
+        return math.hypot(x_p, y_p - h_cam)
+
+    lo, hi = -0.55, 0.35
+    if _impact_r(lo) >= target_r:
+        launch_rad = lo
+    elif _impact_r(hi) <= target_r:
+        launch_rad = hi
+    else:
+        for _ in range(18):
+            mid = 0.5 * (lo + hi)
+            if _impact_r(mid) < target_r:
+                lo = mid
+            else:
+                hi = mid
+        launch_rad = 0.5 * (lo + hi)
+
+    cmd_mrad = int(round((launch_rad * 1000.0) + float(tilt_trim_mrad)))
+    return max(int(tilt_min_mrad), min(int(tilt_max_mrad), cmd_mrad))
+
+
 class SiteCalibrationManager:
     """
     Thread-safe lifecycle manager for zero-config site calibration:
@@ -364,7 +536,8 @@ class SiteCalibrationManager:
     SITE_FINGERPRINT_MATCH_CORR = 0.65
     ROLL_WARN_MRAD = 44.0  # ~2.5 deg
     WALK_TEST_BOX_PAD_PX = 1.0  # Compensates slight YOLOv9 top/bottom PERSON box padding
-    BALLISTIC_DEFAULT_ANGLES_MRAD = (-80, -35, 15, 60)
+    BALLISTIC_DEFAULT_ANGLES_MRAD = (-160, -100, -45, 0)
+    BALLISTIC_DEFAULT_TARGET_RANGES_M = (10.0, 17.0, 26.0, 35.0)
     BALLISTIC_RANGE_CLEAR_SEC = 2.0
     BALLISTIC_IMPACT_WINDOW_MAX = 12
     BALLISTIC_IMPACT_MAX_AGE_SEC = 3.0
@@ -406,6 +579,8 @@ class SiteCalibrationManager:
         self._bal_state = "IDLE"  # IDLE | AIMING | READY_TO_FIRE | FIRING | WALK_TO_IMPACT
         self._bal_pan_mrad = 0
         self._bal_angles: List[int] = list(self.BALLISTIC_DEFAULT_ANGLES_MRAD)
+        self._bal_target_ranges_m: List[float] = list(self.BALLISTIC_DEFAULT_TARGET_RANGES_M)
+        self._bal_custom_angles: bool = False
         self._bal_idx = 0
         self._bal_operator_height_m = DEFAULT_OPERATOR_HEIGHT_M
         self._bal_cmd_mono = 0.0
@@ -619,13 +794,20 @@ class SiteCalibrationManager:
             if (self._bal_active and self._bal_idx < len(self._bal_angles))
             else None
         )
+        cur_target_r = (
+            round(float(self._bal_target_ranges_m[self._bal_idx]), 1)
+            if (self._bal_active and self._bal_idx < len(self._bal_target_ranges_m))
+            else None
+        )
         return {
             "active": self._bal_active,
             "state": self._bal_state,
             "step_index": self._bal_idx,
             "total_steps": len(self._bal_angles),
             "angles_mrad": list(self._bal_angles),
+            "target_ranges_m": [round(float(r), 1) for r in self._bal_target_ranges_m],
             "current_angle_mrad": cur_angle,
+            "current_target_range_m": cur_target_r,
             "pan_mrad": self._bal_pan_mrad,
             "range_clear": (now - self._bal_last_veto_mono) >= self.BALLISTIC_RANGE_CLEAR_SEC,
             "standing_samples_ready": len(recent),
@@ -904,31 +1086,207 @@ class SiteCalibrationManager:
 
     # --- Interactive Shoot & Stand Ballistic + Site Calibration ---
 
+    def _plan_ballistic_stops_unlocked(
+        self,
+        pan_mrad: float,
+        target_ranges_m: Optional[List[float]] = None,
+        h_override: Optional[float] = None,
+        slope_override: Optional[float] = None,
+        trim_override: Optional[float] = None,
+    ) -> Tuple[List[int], List[float]]:
+        """
+        Computes site-specific elevation stops (cmd_tilt_mrad) targeting physical
+        ground distances, automatically capped inside the scanned treeline edge.
+        """
+        optics = self.cfg.optics
+        ctrl = self.cfg.control
+        h_cam = (
+            float(h_override)
+            if h_override is not None
+            else (
+                float(self.data.camera_mount_height_m)
+                if self.data.camera_mount_height_m is not None
+                else float(optics.camera_mount_height_m)
+            )
+        )
+        slope_mrad = (
+            float(slope_override)
+            if slope_override is not None
+            else (
+                float(self.data.ground_slope_mrad)
+                if self.data.ground_slope_mrad is not None
+                else float(optics.ground_slope_mrad)
+            )
+        )
+        if (
+            self.data.ballistics_source == "IMPACT_CAL"
+            and self.data.muzzle_velocity_m_s is not None
+            and self.data.drag_k is not None
+        ):
+            v0 = float(self.data.muzzle_velocity_m_s)
+            dk = float(self.data.drag_k)
+            trim = (
+                float(self.data.tilt_calibration_trim_mrad)
+                if self.data.tilt_calibration_trim_mrad is not None
+                else float(optics.tilt_calibration_trim_mrad)
+            )
+        else:
+            v0 = float(self.cfg.ballistics.muzzle_velocity_m_s)
+            dk = float(self.cfg.ballistics.drag_k)
+            trim = float(optics.tilt_calibration_trim_mrad)
+
+        if trim_override is not None:
+            trim = float(trim_override)
+
+        min_r = max(6.0, float(optics.min_valid_range_m) + 3.0)
+        max_r = float(optics.max_engage_range_m)
+
+        yt = _interpolate_pan_profile(self.data.yard_top_profile, float(pan_mrad))
+        if yt is not None and (yt - slope_mrad) > 10.0:
+            r_edge = h_cam / math.sin(min(1.2, (yt - slope_mrad) / 1000.0))
+            max_r = min(max_r, 0.90 * r_edge)
+        max_r = max(min_r + 6.0, max_r)
+
+        if target_ranges_m is not None and len(target_ranges_m) >= self.BALLISTIC_MIN_SHOTS:
+            ranges = [round(float(np.clip(r, min_r, max_r)), 1) for r in target_ranges_m]
+        else:
+            defaults = list(self.BALLISTIC_DEFAULT_TARGET_RANGES_M)
+            if max_r < defaults[-1] - 1.0:
+                start_r = min(defaults[0], max(min_r, 0.30 * max_r))
+                ranges = [round(float(r) * 2.0) / 2.0 for r in np.linspace(start_r, max_r, len(defaults))]
+            else:
+                ranges = [round(float(min(r, max_r)), 1) for r in defaults]
+
+        angles: List[int] = []
+        for r_m in ranges:
+            ang = solve_tilt_for_ground_range_mrad(
+                r_m,
+                v0_m_s=v0,
+                drag_k=dk,
+                tilt_trim_mrad=trim,
+                camera_mount_height_m=h_cam,
+                ground_slope_mrad=slope_mrad,
+                gravity_m_s2=self.cfg.ballistics.gravity_m_s2,
+                tilt_min_mrad=ctrl.tilt_min_mrad,
+                tilt_max_mrad=ctrl.tilt_max_mrad,
+            )
+            if angles and ang < angles[-1] + 10:
+                ang = min(ctrl.tilt_max_mrad, angles[-1] + 10)
+            angles.append(int(ang))
+        return angles, ranges
+
+    def _replan_remaining_stops_unlocked(self, last_shot: Dict[str, float]):
+        """
+        Adaptively refines remaining elevation stops using live walking samples and
+        the observed impact range of the latest shot, so uncalibrated sites (e.g.
+        high porch vs. low sawhorse) still land Stops 2-4 cleanly inside the yard.
+        """
+        if self._bal_custom_angles or self._bal_idx >= len(self._bal_target_ranges_m):
+            return
+        rem_ranges = self._bal_target_ranges_m[self._bal_idx:]
+        if not rem_ranges:
+            return
+
+        optics = self.cfg.optics
+        h_est = (
+            float(self.data.camera_mount_height_m)
+            if self.data.camera_mount_height_m is not None
+            else float(optics.camera_mount_height_m)
+        )
+        slope_est = (
+            float(self.data.ground_slope_mrad)
+            if self.data.ground_slope_mrad is not None
+            else float(optics.ground_slope_mrad)
+        )
+
+        # Refine (h_est, slope_est) if enough walk + shot samples are already available
+        inv_z_try = list(self._bal_walk_inv_z)
+        tan_dep_try = list(self._bal_walk_tan_dep)
+        for s in self._bal_shots:
+            if s.get("has_feet_obs", 1.0) >= 0.5 and "tan_dep" in s:
+                if "measured_range_m" in s and float(s["measured_range_m"]) >= 3.0:
+                    inv_z_try.append(1.0 / float(s["measured_range_m"]))
+                    tan_dep_try.append(float(s["tan_dep"]))
+                elif "inv_z" in s:
+                    inv_z_try.append(float(s["inv_z"]))
+                    tan_dep_try.append(float(s["tan_dep"]))
+        fit_try = fit_ground_plane_huber(
+            inv_z_try,
+            tan_dep_try,
+            min_samples=max(4, self.WALK_TEST_MIN_SAMPLES // 2),
+            min_depth_span_m=3.0,
+        )
+        if fit_try is not None:
+            h_est, slope_est, _ = fit_try
+
+        # Estimate effective tilt trim offset from the observed impact range
+        r_obs = float(last_shot.get("measured_range_m", last_shot.get("stadia_range_m", 0.0)))
+        cmd_obs = float(last_shot.get("cmd_tilt_mrad", 0.0))
+        trim_est = None
+        if r_obs >= 3.0:
+            v0 = (
+                float(self.data.muzzle_velocity_m_s)
+                if (self.data.ballistics_source == "IMPACT_CAL" and self.data.muzzle_velocity_m_s is not None)
+                else float(self.cfg.ballistics.muzzle_velocity_m_s)
+            )
+            dk = (
+                float(self.data.drag_k)
+                if (self.data.ballistics_source == "IMPACT_CAL" and self.data.drag_k is not None)
+                else float(self.cfg.ballistics.drag_k)
+            )
+            base_trim = (
+                float(self.data.tilt_calibration_trim_mrad)
+                if (self.data.ballistics_source == "IMPACT_CAL" and self.data.tilt_calibration_trim_mrad is not None)
+                else float(optics.tilt_calibration_trim_mrad)
+            )
+            pred_cmd = solve_tilt_for_ground_range_mrad(
+                r_obs,
+                v0_m_s=v0,
+                drag_k=dk,
+                tilt_trim_mrad=base_trim,
+                camera_mount_height_m=h_est,
+                ground_slope_mrad=slope_est,
+                gravity_m_s2=self.cfg.ballistics.gravity_m_s2,
+                tilt_min_mrad=self.cfg.control.tilt_min_mrad,
+                tilt_max_mrad=self.cfg.control.tilt_max_mrad,
+            )
+            trim_delta = float(np.clip(cmd_obs - pred_cmd, -120.0, 120.0))
+            trim_est = float(np.clip(base_trim + trim_delta, -120.0, 120.0))
+
+        new_rem_angles, new_rem_ranges = self._plan_ballistic_stops_unlocked(
+            pan_mrad=float(self._bal_pan_mrad),
+            target_ranges_m=rem_ranges,
+            h_override=h_est,
+            slope_override=slope_est,
+            trim_override=trim_est,
+        )
+        # Ensure next stop is strictly higher than the previous shot's angle
+        prev_ang = int(round(cmd_obs))
+        for i in range(len(new_rem_angles)):
+            min_ang = (prev_ang + 10) if i == 0 else (new_rem_angles[i - 1] + 10)
+            if new_rem_angles[i] < min_ang:
+                new_rem_angles[i] = min(self.cfg.control.tilt_max_mrad, min_ang)
+        self._bal_angles[self._bal_idx:] = new_rem_angles
+        self._bal_target_ranges_m[self._bal_idx:] = new_rem_ranges
+
     def start_ballistic_cal(
         self,
         state,
         operator_height_m: Optional[float] = None,
         angles_mrad: Optional[List[int]] = None,
+        target_ranges_m: Optional[List[float]] = None,
     ) -> Tuple[bool, str]:
         """
         Starts the Shoot & Stand on Impact calibration workflow, solving site height,
         ground slope, muzzle velocity, drag_k, and tilt_calibration_trim_mrad in one pass.
+        Automatically computes site-specific elevation stops from target ground ranges
+        unless explicit angles_mrad are supplied.
         """
         h_m = float(operator_height_m) if operator_height_m is not None else self.data.operator_height_m
         if not (1.20 <= h_m <= 2.30):
             return False, "Operator height must be between 1.20m and 2.30m."
         if not state.is_serial_connected():
             return False, "ESP32 is disconnected; connect turret before starting Impact Calibration."
-
-        if angles_mrad:
-            clean_angles = [
-                max(self.cfg.control.tilt_min_mrad, min(self.cfg.control.tilt_max_mrad, int(round(a))))
-                for a in angles_mrad
-            ]
-        else:
-            clean_angles = list(self.BALLISTIC_DEFAULT_ANGLES_MRAD)
-        if len(clean_angles) < self.BALLISTIC_MIN_SHOTS:
-            return False, f"Need at least {self.BALLISTIC_MIN_SHOTS} elevation angles."
 
         # Safety first: disarm turret, force trigger OFF, clear motion
         state.set_turret_mode("OFF")
@@ -938,16 +1296,33 @@ class SiteCalibrationManager:
         state.command_bus.clear_motion()
 
         cur_pan, _, _, _ = state.get_instantaneous_telemetry()
-        first_tilt = clean_angles[0]
         now = time.monotonic()
 
         with self._lock:
+            if angles_mrad:
+                clean_angles = [
+                    max(self.cfg.control.tilt_min_mrad, min(self.cfg.control.tilt_max_mrad, int(round(a))))
+                    for a in angles_mrad
+                ]
+                if len(clean_angles) < self.BALLISTIC_MIN_SHOTS:
+                    return False, f"Need at least {self.BALLISTIC_MIN_SHOTS} elevation angles."
+                planned_ranges: List[float] = []
+                custom_angles = True
+            else:
+                clean_angles, planned_ranges = self._plan_ballistic_stops_unlocked(
+                    pan_mrad=float(cur_pan), target_ranges_m=target_ranges_m
+                )
+                custom_angles = False
+
+            first_tilt = clean_angles[0]
             self._walk_active = False
             self._sweep_state = self._idle_sweep_state()
             self._bal_active = True
             self._bal_state = "AIMING"
             self._bal_pan_mrad = int(cur_pan)
             self._bal_angles = clean_angles
+            self._bal_target_ranges_m = planned_ranges
+            self._bal_custom_angles = custom_angles
             self._bal_idx = 0
             self._bal_operator_height_m = h_m
             self._bal_cmd_mono = now
@@ -962,13 +1337,15 @@ class SiteCalibrationManager:
             self.data.operator_height_m = h_m
 
         state.command_bus.request_setpoint(int(cur_pan), int(first_tilt))
-        state.set_alert(f"IMPACT CAL STARTED ({len(clean_angles)} angles): Clear range before firing", duration=5.0)
-        log.info(f"[BALLISTIC-CAL] Started at pan={cur_pan:+d} mrad, angles={clean_angles}, op_h={h_m:.3f}m")
-        return True, f"Impact Calibration started ({len(clean_angles)} elevation stops). Ensure range is clear, then tap Fire Shot."
+        state.set_alert(f"IMPACT CAL STARTED ({len(clean_angles)} stops): Clear range before firing", duration=5.0)
+        log.info(
+            f"[BALLISTIC-CAL] Started at pan={cur_pan:+d} mrad, angles={clean_angles}, "
+            f"target_ranges_m={planned_ranges}, op_h={h_m:.3f}m"
+        )
+        return True, f"Impact Calibration started ({len(clean_angles)} site-adjusted stops). Ensure range is clear, then tap Fire Shot."
 
     def fire_ballistic_shot(self, state, rounds: int = 1) -> Tuple[bool, str]:
-        """Fires 1-3 test rounds at the current calibration angle if range is verified clear."""
-        n_rounds = max(1, min(3, int(rounds)))
+        """Fires a single test round at the current calibration angle if range is verified clear."""
         now = time.monotonic()
         if not state.is_serial_connected():
             return False, "ESP32 disconnected."
@@ -984,17 +1361,46 @@ class SiteCalibrationManager:
             if hw_moving:
                 return False, "Wait for turret to finish moving before firing."
             self._bal_fired_tilt_mrad = float(cur_tilt)
-            # ESP32 fires at 4.0 BPS (60ms on + 190ms cooldown = 250ms cycle)
-            pulse_len = {1: 0.080, 2: 0.300, 3: 0.550}[n_rounds]
+            # Single-round pulse (80 ms within 250 ms solenoid cycle)
+            pulse_len = 0.080
             self._bal_state = "FIRING"
             self._bal_fire_until_mono = now + pulse_len + 0.30
             self._bal_impact_window = []
 
         state.command_bus.request_trigger(1, pulse_len=pulse_len, timestamp_mono=now)
         log.warning(
-            f"[BALLISTIC-CAL] Firing {n_rounds} round(s) at tilt={cur_tilt:+d} mrad (pan={cur_pan:+d} mrad)."
+            f"[BALLISTIC-CAL] Firing 1 round at tilt={cur_tilt:+d} mrad (pan={cur_pan:+d} mrad)."
         )
-        return True, f"Fired {n_rounds} round(s) at {cur_tilt:+d} mrad. Disarming — walk to impact site."
+        return True, f"Fired 1 round at {cur_tilt:+d} mrad. Disarming — walk to impact site (or tap Fire Again if missed)."
+
+    def refire_ballistic_shot(self, state) -> Tuple[bool, str]:
+        """
+        Re-aims the turret at the current calibration elevation stop without advancing
+        or recording a shot, so the operator can fire another round if the impact was
+        hard to locate. Re-arms the mandatory 2-second clear-range safety lockout.
+        """
+        if not state.is_serial_connected():
+            return False, "ESP32 disconnected."
+
+        now = time.monotonic()
+        with self._lock:
+            if not self._bal_active or self._bal_state != "WALK_TO_IMPACT":
+                return False, "Fire Again is only available while waiting to mark an impact."
+            if self._bal_idx >= len(self._bal_angles):
+                return False, "No active elevation stop to re-fire."
+            cur_tilt = self._bal_angles[self._bal_idx]
+            pan_mrad = self._bal_pan_mrad
+            self._bal_impact_window = []
+            self._bal_state = "AIMING"
+            self._bal_cmd_mono = now
+            self._bal_last_veto_mono = now  # Enforce 2s clear range before re-firing
+
+        state.command_bus.request_trigger(0)
+        state.command_bus.request_setpoint(pan_mrad, cur_tilt)
+        msg = f"Re-aiming at {cur_tilt:+d} mrad. Clear the yard to fire another round."
+        log.info(f"[BALLISTIC-CAL] {msg}")
+        state.set_alert(msg, duration=4.0)
+        return True, msg
 
     def mark_ballistic_impact(self, state, actual_range_m: Optional[float] = None) -> Tuple[bool, str]:
         """
@@ -1058,6 +1464,8 @@ class SiteCalibrationManager:
             self._bal_idx += 1
             self._bal_impact_window = []
             done_all = self._bal_idx >= len(self._bal_angles)
+            if not done_all:
+                self._replan_remaining_stops_unlocked(shot_rec)
             next_tilt = self._bal_angles[self._bal_idx] if not done_all else 0
             pan_mrad = self._bal_pan_mrad
             if not done_all:

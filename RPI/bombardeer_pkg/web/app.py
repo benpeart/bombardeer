@@ -278,14 +278,14 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
                 except (TypeError, ValueError):
                     return jsonify({"status": "error", "ok": False, "message": "Invalid operator_height_m"}), 400
             angles = data.get("angles_mrad")
-            ok, msg = cal.start_ballistic_cal(state, operator_height_m=h_m, angles_mrad=angles)
+            target_ranges = data.get("target_ranges_m")
+            ok, msg = cal.start_ballistic_cal(
+                state, operator_height_m=h_m, angles_mrad=angles, target_ranges_m=target_ranges
+            )
         elif action == "ballistic_fire":
-            rounds = data.get("rounds", 1)
-            try:
-                rounds = int(rounds)
-            except (TypeError, ValueError):
-                rounds = 1
-            ok, msg = cal.fire_ballistic_shot(state, rounds=rounds)
+            ok, msg = cal.fire_ballistic_shot(state)
+        elif action == "ballistic_refire":
+            ok, msg = cal.refire_ballistic_shot(state)
         elif action == "ballistic_mark":
             raw_rm = data.get("range_m")
             actual_rm = None

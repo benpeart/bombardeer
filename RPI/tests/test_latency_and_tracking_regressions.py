@@ -449,13 +449,13 @@ def test_reconstruct_box_at_center_preserves_size_and_vertical_aim_offset():
     assert (shifted[3] - shifted[1]) == 60.0
 
 
-def test_motion_servo_grazing_head_bob_eliminates_tilt_chatter():
+def test_motion_servo_grazing_head_bob_eliminates_tilt_chatter(tmp_path):
     """
     Reproduces 06:43:06-11: stationary grazing deer at 14.2m with +-7-9 mrad vertical
     error oscillations. In WILDLIFE ON mode, tilt hysteresis deadband (10 mrad) must
     keep tilt velocity command at 0 (no -92 <-> -99 bounce).
     """
-    cfg = load_config(env={})
+    cfg = load_config(base_dir=str(tmp_path), env={})
     cfg.control.motion_loop_interval_sec = 0.005
     cfg.control.setpoint_min_interval_sec = 0.005
     _, drop_mrad, _, _ = compute_drag_ballistics(14.2, -95.0, 0.0, 0.0, cfg.ballistics)
