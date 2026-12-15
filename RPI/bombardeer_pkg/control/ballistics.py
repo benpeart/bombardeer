@@ -411,14 +411,26 @@ def evaluate_ground_plane(
     net_dep_mrad = opt_dep_mrad - float(tilt_at_cap) - optics.ground_slope_mrad
     if net_dep_mrad >= 25.0 and y_bottom < (cam.frame_height - 8):
         r_ground = optics.camera_mount_height_m / math.sin(net_dep_mrad / 1000.0)
-        est_height_m = (bh_px * r_ground) / optics.focal_length_px
-        if est_height_m > max_animal_height_m:
-            return False, f"HEIGHT({est_height_m:.2f}m)", stadia_range_m
+        cross_slope_sin = abs(math.sin(float(pan_at_cap) / 1000.0))
+        # Only enforce the hard HEIGHT veto when depression is steep enough (>= 40 mrad)
+        # to avoid shallow-angle 1/theta blowups from night IR leg occlusion or terrain
+        # undulation. Add a small base jitter margin (~4 mrad) plus pan cross-slope margin
+        # (up to +25 mrad at 90 deg pan) while keeping mid/close-range tall vetoes sharp.
+        if net_dep_mrad >= 40.0:
+            height_margin_mrad = 4.0 + (25.0 * cross_slope_sin)
+            r_ground_conservative = optics.camera_mount_height_m / math.sin(
+                min(1.45, (net_dep_mrad + height_margin_mrad) / 1000.0)
+            )
+            est_height_m = (bh_px * r_ground_conservative) / optics.focal_length_px
+            if est_height_m > max_animal_height_m:
+                return False, f"HEIGHT({est_height_m:.2f}m)", stadia_range_m
         # Inverse-variance range fusion: ground-plane relative error grows as
-        # sigma_theta / net_dep (1/theta^2 range sensitivity at long range), while
-        # stadia relative error (~18% from deer posture/size) stays roughly constant.
+        # sigma_theta / net_dep (1/theta^2 range sensitivity at long range, plus
+        # cross-slope uncertainty when panned sideways), while stadia relative error
+        # (~18% from deer posture/size) stays roughly constant.
         net_dep_rad = max(0.025, net_dep_mrad / 1000.0)
-        rel_sigma_gnd = 0.015 / net_dep_rad
+        sigma_theta_rad = 0.015 + (0.025 * cross_slope_sin)
+        rel_sigma_gnd = sigma_theta_rad / net_dep_rad
         rel_sigma_stadia = 0.18
         var_g = rel_sigma_gnd * rel_sigma_gnd
         var_s = rel_sigma_stadia * rel_sigma_stadia

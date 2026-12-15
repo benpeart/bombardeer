@@ -231,7 +231,7 @@
         .cal-hero-desc { font-size: 0.72rem; color: #8b949e; line-height: 1.35; }
 
         .cal-sub-label { font-size: 0.66rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: #8b949e; margin-bottom: 6px; }
-        .cal-quick-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+        .cal-quick-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
         .cal-quick-card {
             background: #161b22; border: 1px solid #30363d; border-radius: 7px;
             padding: 8px 10px; display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
@@ -420,6 +420,19 @@
         </div>
     </div>
 
+    <!-- 4d. Static Trunk Learning Banner -->
+    <div id="trunkBanner" class="wizard-card wizard-walk">
+        <div class="wizard-top">
+            <span id="trunkBannerTitle" class="wizard-title">Learning Static Tree Trunks (Keep Yard Clear)</span>
+            <span id="trunkBannerPill" class="status-pill pill-cal">16.0s</span>
+        </div>
+        <div id="trunkBannerSub" class="wizard-sub">Recording any false PERSON detections on empty-yard trunks with appearance verification patches.</div>
+        <div class="wizard-footer">
+            <span id="trunkBannerMeta" class="tools-summary">0 trunk(s) masked</span>
+            <button class="btn-site btn-danger" onclick="cancelSiteCalibration()">Cancel</button>
+        </div>
+    </div>
+
     <div id="siteFeedback" class="site-feedback"></div>
 
     <!-- 5. Clean Collapsible Calibration & Tools Drawer (3 Logical Tabs) -->
@@ -479,6 +492,16 @@
                         </div>
                         <div class="cal-quick-actions">
                             <button id="btnSiteSweep" class="btn-site" onclick="triggerBootSweep()">Boot Sweep</button>
+                        </div>
+                    </div>
+                    <div class="cal-quick-card">
+                        <div>
+                            <div class="cal-quick-title">Static Trunks <span id="trunkCountMeta" class="tools-summary"></span></div>
+                            <div class="cal-quick-desc">16s empty-yard scan to mask false daylight trunk PERSON vetoes (appearance-verified).</div>
+                        </div>
+                        <div class="cal-quick-actions">
+                            <button id="btnTrunkScan" class="btn-site" onclick="startTrunkScan()">Learn Trunks</button>
+                            <button id="btnTrunkClear" class="btn-site btn-danger" style="display:none;" onclick="clearTrunkMasks()">Clear</button>
                         </div>
                     </div>
                 </div>
@@ -767,6 +790,12 @@ function triggerBootSweep() {
     selectToolsTab("diag");
     postSiteCal({ action: "sweep" });
 }
+function startTrunkScan() {
+    if (!confirm("Confirm the yard is completely clear of people before running the 16-second static trunk scan.")) return;
+    toggleToolsDrawer(false);
+    postSiteCal({ action: "trunk_scan_start" });
+}
+function clearTrunkMasks() { postSiteCal({ action: "trunk_clear" }); }
 function resetSiteCalibration() {
     if (!confirm("Reset all saved site and ballistic calibration?")) return;
     postSiteCal({ action: "reset", trigger_sweep: false });
@@ -850,13 +879,23 @@ function updateSiteCalUI(d) {
     const sStr = cal.ground_slope_mrad != null ? `Slope ${cal.ground_slope_mrad >= 0 ? "+" : ""}${cal.ground_slope_mrad.toFixed(0)}mrad` : "";
     document.getElementById("toolsSummary").textContent = [hStr, sStr].filter(Boolean).join(" · ");
 
-    const busy = !!bcal.active || !!cal.walk_test_active || cal.sweep_state === "SWEEPING";
+    const busy = !!bcal.active || !!cal.walk_test_active || !!cal.trunk_scan_active || cal.sweep_state === "SWEEPING";
     document.getElementById("btnImpactStart").disabled = busy;
     document.getElementById("btnWalkStart").disabled = busy;
     document.getElementById("btnPinRange").disabled = busy;
     document.getElementById("btnSiteSweep").disabled = busy;
+    document.getElementById("btnTrunkScan").disabled = busy;
     document.getElementById("btnSiteReset").disabled = busy;
     document.getElementById("btnClearPin").style.display = cal.landmark_pin ? "inline-block" : "none";
+    const trunkCnt = cal.static_trunk_count || 0;
+    document.getElementById("trunkCountMeta").textContent = trunkCnt > 0 ? `(${trunkCnt} masked)` : "";
+    document.getElementById("btnTrunkClear").style.display = trunkCnt > 0 ? "inline-block" : "none";
+    const tb = document.getElementById("trunkBanner");
+    tb.classList.toggle("visible", !!cal.trunk_scan_active);
+    if (cal.trunk_scan_active) {
+        document.getElementById("trunkBannerPill").textContent = `${(cal.trunk_scan_remaining_sec || 0).toFixed(1)}s`;
+        document.getElementById("trunkBannerMeta").textContent = `${trunkCnt} trunk(s) masked (+${cal.trunk_scan_added || 0} this scan)`;
+    }
 
     // Impact Cal Wizard
     const iw = document.getElementById("impactWizard");

@@ -11,6 +11,7 @@
      across depth converge on (camera_mount_height_m, ground_slope_mrad).
 """
 
+import base64
 from dataclasses import asdict, dataclass, field, replace
 import json
 import logging
@@ -59,6 +60,8 @@ class SiteCalibrationData:
     pan_offset_mrad: Optional[float] = None
     ballistic_rms_m: float = 0.0
     ballistic_shots: List[Dict[str, float]] = field(default_factory=list)
+    # Appearance-verified static tree-trunk masks (world angles + 16x32 gray patch)
+    static_trunk_masks: List[Dict[str, object]] = field(default_factory=list)
 
 
 def compute_scene_fingerprint(frame_bgr_or_rgb: np.ndarray) -> List[float]:
@@ -472,6 +475,91 @@ def _interpolate_pan_profile(profile: Dict[str, float], pan_mrad: float) -> Opti
 
 
 
+
+def extract_trunk_patch(
+    frame_bgr_or_rgb: np.ndarray,
+    box_xyxy,
+    patch_w: int = 16,
+    patch_h: int = 32,
+    pad_px: int = 0,
+) -> Optional[np.ndarray]:
+    """
+    Extracts a normalized grayscale patch around a candidate trunk box (with ~20%
+    context expansion) for appearance-verified static trunk suppression.
+    If pad_px > 0, returns a (patch_h + 2*pad_px, patch_w + 2*pad_px) search patch
+    so template matching tolerates small 1-2 px camera jitter or wind sway.
+    """
+    if frame_bgr_or_rgb is None or frame_bgr_or_rgb.size == 0:
+        return None
+    h, w = frame_bgr_or_rgb.shape[:2]
+    bx1, by1, bx2, by2 = [float(v) for v in box_xyxy]
+    bw = max(4.0, bx2 - bx1)
+    bh = max(4.0, by2 - by1)
+    ctx_x = max(4.0, 0.25 * bw)
+    ctx_y = max(4.0, 0.20 * bh)
+
+    # Extra source margin when returning a padded search region
+    extra_x = (pad_px / float(max(1, patch_w))) * (bw + 2.0 * ctx_x) if pad_px > 0 else 0.0
+    extra_y = (pad_px / float(max(1, patch_h))) * (bh + 2.0 * ctx_y) if pad_px > 0 else 0.0
+
+    x1 = max(0, int(math.floor(bx1 - ctx_x - extra_x)))
+    y1 = max(0, int(math.floor(by1 - ctx_y - extra_y)))
+    x2 = min(w, int(math.ceil(bx2 + ctx_x + extra_x)))
+    y2 = min(h, int(math.ceil(by2 + ctx_y + extra_y)))
+    if (x2 - x1) < 4 or (y2 - y1) < 4:
+        return None
+
+    roi = frame_bgr_or_rgb[y1:y2, x1:x2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+    out_w = patch_w + 2 * pad_px
+    out_h = patch_h + 2 * pad_px
+    return cv2.resize(gray, (out_w, out_h), interpolation=cv2.INTER_AREA)
+
+
+def encode_trunk_patch(patch: np.ndarray) -> str:
+    return base64.b64encode(np.ascontiguousarray(patch, dtype=np.uint8).tobytes()).decode("ascii")
+
+
+def decode_trunk_patch(b64_str: str, patch_w: int = 16, patch_h: int = 32) -> Optional[np.ndarray]:
+    if not isinstance(b64_str, str) or not b64_str:
+        return None
+    try:
+        raw = base64.b64decode(b64_str.encode("ascii"))
+        if len(raw) != (patch_w * patch_h):
+            return None
+        return np.frombuffer(raw, dtype=np.uint8).reshape((patch_h, patch_w)).copy()
+    except Exception:
+        return None
+
+
+def match_trunk_patch_aligned(
+    saved_patch: np.ndarray, live_search_patch: np.ndarray
+) -> Tuple[float, Optional[np.ndarray]]:
+    """
+    Computes normalized cross-correlation (cv2.TM_CCOEFF_NORMED) between a saved
+    empty-yard trunk patch and a live search patch, returning (max_corr, aligned_live_patch).
+    Fails safe (0.0, None) on flat or low-contrast regions so dark/occluded frames
+    never falsely suppress a person or corrupt the gradual-drift working patch.
+    """
+    if saved_patch is None or live_search_patch is None:
+        return 0.0, None
+    sh, sw = saved_patch.shape[:2]
+    if live_search_patch.shape[0] < sh or live_search_patch.shape[1] < sw:
+        return 0.0, None
+    if float(saved_patch.std()) < 6.0 or float(live_search_patch.std()) < 6.0:
+        return 0.0, None
+    res = cv2.matchTemplate(live_search_patch, saved_patch, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, (mx, my) = cv2.minMaxLoc(res)
+    aligned = live_search_patch[my:my + sh, mx:mx + sw].copy()
+    return float(max_val), aligned
+
+
+def compare_trunk_patch_live(saved_patch: np.ndarray, live_search_patch: np.ndarray) -> float:
+    """Returns normalized cross-correlation between a saved trunk patch and a live search patch."""
+    corr, _ = match_trunk_patch_aligned(saved_patch, live_search_patch)
+    return corr
+
+
 def solve_tilt_for_ground_range_mrad(
     target_range_m: float,
     v0_m_s: float,
@@ -542,6 +630,15 @@ class SiteCalibrationManager:
     BALLISTIC_IMPACT_WINDOW_MAX = 12
     BALLISTIC_IMPACT_MAX_AGE_SEC = 3.0
     BALLISTIC_MIN_SHOTS = 2
+    TRUNK_SCAN_DURATION_SEC = 16.0
+    TRUNK_MAX_SUPPRESS_SCORE = 0.80
+    TRUNK_MIN_PATCH_CORR = 0.80
+    TRUNK_MATCH_TOL_MRAD = 35.0
+    TRUNK_MAX_MASKS = 48
+    TRUNK_MAX_PATCHES_PER_MASK = 4
+    TRUNK_BANK_DIVERSITY_CORR = 0.92
+    TRUNK_DRIFT_BLEND_ALPHA = 0.12
+    TRUNK_DRIFT_INTERVAL_SEC = 30.0
 
     def __init__(self, cfg: BombardeerConfig, cal_path: Optional[str] = None, auto_boot_sweep: bool = False):
         self.cfg = cfg
@@ -594,6 +691,14 @@ class SiteCalibrationManager:
         # Recent standing-person samples for impact marking:
         # (capture_mono, x_feet, y_feet, inv_z, tan_dep, lateral_mrad)
         self._bal_impact_window: List[Tuple[float, float, float, float, float, float]] = []
+
+        # Interactive clear-yard static trunk learning scan & volatile RAM drift cache
+        self._trunk_scan_active = False
+        self._trunk_scan_end_mono = 0.0
+        self._trunk_scan_added = 0
+        self._trunk_working_patches: Dict[int, np.ndarray] = {}
+        self._trunk_last_refresh_mono: Dict[int, float] = {}
+        self._trunk_passive_check_mono: float = 0.0
 
         self._load()
         if self.auto_boot_sweep:
@@ -655,6 +760,23 @@ class SiteCalibrationManager:
                     for item in raw_shots
                     if isinstance(item, dict)
                 ]
+            raw_trunks = raw.get("static_trunk_masks", [])
+            if isinstance(raw_trunks, list):
+                loaded_trunks = []
+                for item in raw_trunks[:self.TRUNK_MAX_MASKS]:
+                    if not isinstance(item, dict) or "pan_mrad" not in item or "tilt_mrad" not in item:
+                        continue
+                    rec = dict(item)
+                    bank = [p for p in rec.get("patches_b64", []) if isinstance(p, str) and p]
+                    legacy = rec.get("patch_b64")
+                    if not bank and isinstance(legacy, str) and legacy:
+                        bank = [legacy]
+                    if not bank:
+                        continue
+                    rec["patches_b64"] = bank[-self.TRUNK_MAX_PATCHES_PER_MASK:]
+                    rec["patch_b64"] = rec["patches_b64"][-1]
+                    loaded_trunks.append(rec)
+                d.static_trunk_masks = loaded_trunks
             self.data = d
             log.info(
                 f"[SITE-CAL] Loaded {path} | Sweep:{d.boot_sweep_completed} "
@@ -704,9 +826,13 @@ class SiteCalibrationManager:
     # --- Motion Ownership & Status ---
 
     def is_motion_owned(self) -> bool:
-        """True while boot sweep, walk-test, or ballistic impact cal owns turret motion."""
+        """True while boot sweep, walk-test, ballistic impact cal, or trunk scan owns turret motion."""
         with self._lock:
-            return self._walk_active or self._bal_active or (self._sweep_state == "SWEEPING")
+            return self._walk_active or self._bal_active or self._trunk_scan_active or (self._sweep_state == "SWEEPING")
+
+    def is_trunk_scan_active(self) -> bool:
+        with self._lock:
+            return self._trunk_scan_active
 
     def is_walk_test_active(self) -> bool:
         with self._lock:
@@ -735,6 +861,9 @@ class SiteCalibrationManager:
                     f"WALK-TEST ({self._walk_operator_height_m * 3.28084:.2f}ft): "
                     f"{len(self._walk_inv_z)}/{self.WALK_TEST_MIN_SAMPLES}+ pts | Span:{span:.1f}m"
                 )
+            if self._trunk_scan_active:
+                rem = max(0.0, self._trunk_scan_end_mono - time.monotonic())
+                return f"TRUNK SCAN (KEEP YARD CLEAR): {rem:.1f}s left | {len(self.data.static_trunk_masks)} masked"
             if self._sweep_state == "SWEEPING":
                 if self._sweep_returning_home:
                     return "SITE BOOT SWEEP: Returning home..."
@@ -777,6 +906,10 @@ class SiteCalibrationManager:
                 "ballistic_rms_m": round(self.data.ballistic_rms_m, 2),
                 "ballistic_shots_saved": len(self.data.ballistic_shots),
                 "ballistic_cal": self._get_ballistic_status_unlocked(),
+                "static_trunk_count": len(self.data.static_trunk_masks),
+                "trunk_scan_active": self._trunk_scan_active,
+                "trunk_scan_remaining_sec": round(max(0.0, self._trunk_scan_end_mono - time.monotonic()), 1) if self._trunk_scan_active else 0.0,
+                "trunk_scan_added": self._trunk_scan_added,
             }
 
     def _get_ballistic_status_unlocked(self) -> dict:
@@ -1810,12 +1943,448 @@ class SiteCalibrationManager:
                 self._bal_walk_tan_dep.append(float(math.tan(dep_f)))
                 self._bal_last_walk_mono = eff_capture_mono
 
+    # --- Appearance-Verified Static Trunk Filter (Hybrid Multi-Patch Bank + Gradual-Drift Refresh) ---
+
+    def _box_to_world_angles(self, box_xyxy, pan_at_cap: float, tilt_at_cap: float) -> Tuple[float, float, float, float]:
+        """Converts a canonical 1280x720 box into (world_pan, world_tilt, w_mrad, h_mrad)."""
+        cam, optics = self.cfg.camera, self.cfg.optics
+        bx1, by1, bx2, by2 = [float(v) for v in box_xyxy]
+        xc = 0.5 * (bx1 + bx2)
+        yc = 0.5 * (by1 + by2)
+        f = float(optics.focal_length_px)
+        opt_pan = math.atan2(-(xc - cam.optical_center[0]), f) * 1000.0
+        opt_tilt = math.atan2(-(yc - cam.optical_center[1]), f) * 1000.0
+        w_mrad = abs(math.atan2(bx2 - cam.optical_center[0], f) - math.atan2(bx1 - cam.optical_center[0], f)) * 1000.0
+        h_mrad = abs(math.atan2(by2 - cam.optical_center[1], f) - math.atan2(by1 - cam.optical_center[1], f)) * 1000.0
+        return float(pan_at_cap) + opt_pan, float(tilt_at_cap) + opt_tilt, float(w_mrad), float(h_mrad)
+
+    def _world_angles_to_box(
+        self,
+        w_pan: float,
+        w_tilt: float,
+        w_mrad: float,
+        h_mrad: float,
+        pan_at_cap: float,
+        tilt_at_cap: float,
+    ) -> Optional[List[float]]:
+        """
+        Projects a saved world-space trunk zone into canonical 1280x720 pixel coordinates
+        for the camera's current (pan_at_cap, tilt_at_cap) without moving the turret.
+        Returns None if the trunk falls outside the visible frame.
+        """
+        cam, optics = self.cfg.camera, self.cfg.optics
+        opt_pan = float(w_pan) - float(pan_at_cap)
+        opt_tilt = float(w_tilt) - float(tilt_at_cap)
+        if abs(opt_pan) > 1050.0 or abs(opt_tilt) > 700.0:
+            return None
+        f = float(optics.focal_length_px)
+        xc = cam.optical_center[0] - f * math.tan(opt_pan / 1000.0)
+        yc = cam.optical_center[1] - f * math.tan(opt_tilt / 1000.0)
+        bw = max(6.0, f * abs(math.tan((opt_pan + 0.5 * w_mrad) / 1000.0) - math.tan((opt_pan - 0.5 * w_mrad) / 1000.0)))
+        bh = max(10.0, f * abs(math.tan((opt_tilt + 0.5 * h_mrad) / 1000.0) - math.tan((opt_tilt - 0.5 * h_mrad) / 1000.0)))
+        bx1, by1 = xc - 0.5 * bw, yc - 0.5 * bh
+        bx2, by2 = xc + 0.5 * bw, yc + 0.5 * bh
+        if bx1 < 6.0 or by1 < 6.0 or bx2 > (cam.frame_width - 6.0) or by2 > (cam.frame_height - 6.0):
+            return None
+        return [bx1, by1, bx2, by2]
+
+    def _get_mask_bank_patches(self, mask: Dict[str, object]) -> List[np.ndarray]:
+        """Decodes all persisted reference patches for a trunk mask (supports legacy single patch_b64)."""
+        pw = int(mask.get("patch_w", 16))
+        ph = int(mask.get("patch_h", 32))
+        b64_list = mask.get("patches_b64")
+        if not isinstance(b64_list, list) or not b64_list:
+            legacy = mask.get("patch_b64")
+            b64_list = [legacy] if isinstance(legacy, str) and legacy else []
+        patches: List[np.ndarray] = []
+        for b64_str in b64_list:
+            p = decode_trunk_patch(b64_str, patch_w=pw, patch_h=ph)
+            if p is not None:
+                patches.append(p)
+        return patches
+
+    def _match_mask_against_live(
+        self,
+        mask: Dict[str, object],
+        live_search_patch: Optional[np.ndarray],
+        working_patch: Optional[np.ndarray] = None,
+    ) -> Tuple[float, Optional[np.ndarray]]:
+        """
+        Evaluates live_search_patch against the volatile RAM working patch (if present)
+        and all persisted bank patches, returning (best_corr, best_aligned_live_patch).
+        """
+        if live_search_patch is None:
+            return 0.0, None
+        best_corr = 0.0
+        best_aligned: Optional[np.ndarray] = None
+
+        candidates: List[np.ndarray] = []
+        if working_patch is not None:
+            candidates.append(np.clip(np.rint(working_patch), 0, 255).astype(np.uint8))
+        candidates.extend(self._get_mask_bank_patches(mask))
+
+        for ref_p in candidates:
+            corr, aligned = match_trunk_patch_aligned(ref_p, live_search_patch)
+            if corr > best_corr:
+                best_corr = corr
+                best_aligned = aligned
+        return best_corr, best_aligned
+
+    def _blend_working_patch_unlocked(
+        self, mask_idx: int, aligned_live: np.ndarray, mono_now: float
+    ) -> bool:
+        """
+        Gradually blends an appearance-verified live trunk patch into the volatile RAM
+        working patch (never persisted to disk) at most once every TRUNK_DRIFT_INTERVAL_SEC.
+        """
+        last_ts = self._trunk_last_refresh_mono.get(mask_idx, -1e9)
+        if (mono_now - last_ts) < self.TRUNK_DRIFT_INTERVAL_SEC:
+            return False
+        live_f = aligned_live.astype(np.float32)
+        cur = self._trunk_working_patches.get(mask_idx)
+        if cur is None or cur.shape != live_f.shape:
+            self._trunk_working_patches[mask_idx] = live_f
+        else:
+            alpha = self.TRUNK_DRIFT_BLEND_ALPHA
+            self._trunk_working_patches[mask_idx] = ((1.0 - alpha) * cur) + (alpha * live_f)
+        self._trunk_last_refresh_mono[mask_idx] = mono_now
+        return True
+
+    def start_trunk_scan(self, state, duration_sec: Optional[float] = None) -> Tuple[bool, str]:
+        """
+        Starts a short clear-yard daylight scan IN PLACE (zero turret movement) that
+        records persistent low/medium-confidence false PERSON detections (tree trunks/posts)
+        with their world angles and 16x32 patches. Re-running under different lighting
+        (sunny, overcast, snow) appends diverse patches into each trunk's 4-patch bank.
+        """
+        dur = float(duration_sec) if duration_sec is not None else self.TRUNK_SCAN_DURATION_SEC
+        dur = max(2.0, min(20.0, dur))
+
+        state.set_turret_mode("OFF")
+        state.clear_primary_target()
+        state.target_filter.reset()
+        state.command_bus.request_trigger(0)
+        state.command_bus.clear_motion()
+
+        now = time.monotonic()
+        with self._lock:
+            self._walk_active = False
+            self._bal_active = False
+            self._bal_state = "IDLE"
+            self._sweep_state = self._idle_sweep_state()
+            self._trunk_scan_active = True
+            self._trunk_scan_end_mono = now + dur
+            self._trunk_scan_added = 0
+
+        msg = f"TRUNK SCAN ({dur:.0f}s): Keep yard clear of people..."
+        state.set_alert(msg, duration=dur)
+        log.info(f"[SITE-CAL] Static trunk scan started ({dur:.1f}s, stationary).")
+        return True, msg
+
+    def step_trunk_scan(self, mono_now: float, state=None):
+        """Completes the clear-yard static trunk scan when its timer expires."""
+        finished = False
+        total_masks = 0
+        added = 0
+        with self._lock:
+            if self._trunk_scan_active and mono_now >= self._trunk_scan_end_mono:
+                self._trunk_scan_active = False
+                total_masks = len(self.data.static_trunk_masks)
+                added = self._trunk_scan_added
+                self._save_unlocked()
+                finished = True
+        if finished:
+            msg = f"TRUNK SCAN COMPLETE: {total_masks} static trunk mask(s) saved (+{added} new)"
+            log.info(f"[SITE-CAL] {msg}")
+            if state is not None:
+                state.set_alert(msg, duration=5.0)
+
+    def ingest_trunk_scan_detections(
+        self,
+        veto_boxes: List[dict],
+        frame_lores: Optional[np.ndarray],
+        pan_at_cap: float,
+        tilt_at_cap: float,
+        is_monochrome: bool,
+        mono_now: float,
+    ) -> int:
+        """
+        Records static daylight PERSON false positives during an active clear-yard trunk scan.
+        Appends up to TRUNK_MAX_PATCHES_PER_MASK diverse lighting patches per trunk.
+        Never records VEHICLEs or high-confidence PERSON (>= 0.80) detections.
+        """
+        if is_monochrome or frame_lores is None or not veto_boxes:
+            return 0
+        with self._lock:
+            if not self._trunk_scan_active:
+                return 0
+
+        recorded = 0
+        for v in veto_boxes:
+            if str(v.get("class", "")).upper() != "PERSON":
+                continue
+            score = float(v.get("score", 0.0))
+            if score >= self.TRUNK_MAX_SUPPRESS_SCORE:
+                continue
+            box = v.get("box")
+            if not box or len(box) != 4:
+                continue
+            patch = extract_trunk_patch(frame_lores, box, patch_w=16, patch_h=32, pad_px=0)
+            if patch is None or float(patch.std()) < 6.0:
+                continue
+            w_pan, w_tilt, w_mrad, h_mrad = self._box_to_world_angles(box, pan_at_cap, tilt_at_cap)
+            patch_b64 = encode_trunk_patch(patch)
+
+            with self._lock:
+                if not self._trunk_scan_active:
+                    break
+                merged = False
+                for idx, m in enumerate(self.data.static_trunk_masks):
+                    if (
+                        abs(float(m["pan_mrad"]) - w_pan) <= self.TRUNK_MATCH_TOL_MRAD
+                        and abs(float(m["tilt_mrad"]) - w_tilt) <= self.TRUNK_MATCH_TOL_MRAD
+                    ):
+                        n_prev = int(m.get("samples", 1))
+                        alpha = 1.0 / float(n_prev + 1)
+                        m["pan_mrad"] = round((1.0 - alpha) * float(m["pan_mrad"]) + alpha * w_pan, 1)
+                        m["tilt_mrad"] = round((1.0 - alpha) * float(m["tilt_mrad"]) + alpha * w_tilt, 1)
+                        m["w_mrad"] = round(max(float(m.get("w_mrad", w_mrad)), w_mrad), 1)
+                        m["h_mrad"] = round(max(float(m.get("h_mrad", h_mrad)), h_mrad), 1)
+                        m["max_score"] = round(max(float(m.get("max_score", score)), score), 3)
+                        m["samples"] = n_prev + 1
+
+                        # Maintain a diverse persisted multi-patch bank (up to 4 lighting conditions)
+                        bank = [p for p in m.get("patches_b64", []) if isinstance(p, str) and p]
+                        if not bank and isinstance(m.get("patch_b64"), str) and m["patch_b64"]:
+                            bank = [m["patch_b64"]]
+                        max_bank_corr = 0.0
+                        for existing_p in self._get_mask_bank_patches(m):
+                            c = compare_trunk_patch_live(existing_p, patch)
+                            if c > max_bank_corr:
+                                max_bank_corr = c
+                        if max_bank_corr < self.TRUNK_BANK_DIVERSITY_CORR or not bank:
+                            bank.append(patch_b64)
+                            if len(bank) > self.TRUNK_MAX_PATCHES_PER_MASK:
+                                bank = bank[-self.TRUNK_MAX_PATCHES_PER_MASK:]
+                        m["patches_b64"] = bank
+                        m["patch_b64"] = bank[-1]
+                        # Refresh volatile RAM working patch to current verified lighting
+                        self._trunk_working_patches[idx] = patch.astype(np.float32)
+                        self._trunk_last_refresh_mono[idx] = mono_now
+                        merged = True
+                        break
+                if not merged and len(self.data.static_trunk_masks) < self.TRUNK_MAX_MASKS:
+                    new_idx = len(self.data.static_trunk_masks)
+                    self.data.static_trunk_masks.append({
+                        "pan_mrad": round(w_pan, 1),
+                        "tilt_mrad": round(w_tilt, 1),
+                        "w_mrad": round(w_mrad, 1),
+                        "h_mrad": round(h_mrad, 1),
+                        "patch_w": 16,
+                        "patch_h": 32,
+                        "patch_b64": patch_b64,
+                        "patches_b64": [patch_b64],
+                        "samples": 1,
+                        "max_score": round(score, 3),
+                    })
+                    self._trunk_working_patches[new_idx] = patch.astype(np.float32)
+                    self._trunk_last_refresh_mono[new_idx] = mono_now
+                    self._trunk_scan_added += 1
+                recorded += 1
+        return recorded
+
+    def clear_trunk_masks(self, state=None) -> Tuple[bool, str]:
+        with self._lock:
+            n_old = len(self.data.static_trunk_masks)
+            self.data.static_trunk_masks = []
+            self._trunk_scan_active = False
+            self._trunk_scan_added = 0
+            self._trunk_working_patches.clear()
+            self._trunk_last_refresh_mono.clear()
+            self._trunk_passive_check_mono = 0.0
+            self._save_unlocked()
+        msg = f"Cleared {n_old} static trunk mask(s)." if n_old else "No static trunk masks were saved."
+        if state is not None and n_old:
+            state.set_alert("STATIC TRUNK MASKS CLEARED", duration=3.0)
+        return True, msg
+
+    def refresh_visible_trunk_patches(
+        self,
+        frame_lores: Optional[np.ndarray],
+        pan_cap: float,
+        tilt_cap: float,
+        hw_moving: bool,
+        is_monochrome: bool,
+        has_target: bool,
+        has_active_veto: bool,
+        mono_now: float,
+    ) -> int:
+        """
+        Passive gradual-drift RAM patch refresh (ZERO turret/camera movement).
+        While stationary in daylight with no active target or person/vehicle veto,
+        checks each operator-registered trunk visible in the current frame and
+        blends its aligned live patch (alpha=0.12, every 30s) ONLY when live
+        correlation is already >= TRUNK_MIN_PATCH_CORR (0.80). Any sudden step-change
+        (e.g., a person walking in front of the trunk) immediately freezes refresh.
+        """
+        if hw_moving or is_monochrome or has_target or has_active_veto or frame_lores is None:
+            return 0
+
+        with self._lock:
+            if (
+                self._walk_active
+                or self._bal_active
+                or self._trunk_scan_active
+                or self._sweep_state == "SWEEPING"
+                or not self.data.static_trunk_masks
+            ):
+                return 0
+            if (mono_now - self._trunk_passive_check_mono) < 5.0:
+                return 0
+            self._trunk_passive_check_mono = mono_now
+            snapshot = [
+                (
+                    idx,
+                    dict(m),
+                    self._trunk_working_patches.get(idx).copy() if idx in self._trunk_working_patches else None,
+                    self._trunk_last_refresh_mono.get(idx, -1e9),
+                )
+                for idx, m in enumerate(self.data.static_trunk_masks)
+            ]
+
+        updates: List[Tuple[int, np.ndarray]] = []
+        for idx, m, work_p, last_ts in snapshot:
+            if (mono_now - last_ts) < self.TRUNK_DRIFT_INTERVAL_SEC:
+                continue
+            proj_box = self._world_angles_to_box(
+                float(m["pan_mrad"]),
+                float(m["tilt_mrad"]),
+                float(m.get("w_mrad", 20.0)),
+                float(m.get("h_mrad", 40.0)),
+                pan_cap,
+                tilt_cap,
+            )
+            if proj_box is None:
+                continue
+            pw = int(m.get("patch_w", 16))
+            ph = int(m.get("patch_h", 32))
+            live_search = extract_trunk_patch(frame_lores, proj_box, patch_w=pw, patch_h=ph, pad_px=2)
+            corr, aligned = self._match_mask_against_live(m, live_search, working_patch=work_p)
+            if aligned is not None and corr >= self.TRUNK_MIN_PATCH_CORR:
+                updates.append((idx, aligned))
+
+        if not updates:
+            return 0
+
+        refreshed = 0
+        with self._lock:
+            n_masks = len(self.data.static_trunk_masks)
+            for idx, aligned in updates:
+                if idx < n_masks and self._blend_working_patch_unlocked(idx, aligned, mono_now):
+                    refreshed += 1
+        return refreshed
+
+    def filter_static_trunk_vetoes(
+        self,
+        veto_boxes: List[dict],
+        frame_lores: Optional[np.ndarray],
+        pan_at_cap: float,
+        tilt_at_cap: float,
+        is_monochrome: bool = False,
+        mono_now: Optional[float] = None,
+    ) -> Tuple[List[dict], List[dict]]:
+        """
+        Suppresses daylight PERSON false vetoes ONLY when:
+          1. Not in Walk Cal, Shoot & Walk, or Trunk Scan.
+          2. Detection is PERSON with score < TRUNK_MAX_SUPPRESS_SCORE (0.80) (never VEHICLE).
+          3. Box center & size match a learned static trunk in world coordinates.
+          4. Live 16x32 grayscale patch correlates >= TRUNK_MIN_PATCH_CORR (0.80) with
+             either the trunk's volatile gradual-drift working patch or any persisted
+             patch in its multi-lighting bank (if a real person walks in front of the
+             trunk, correlation drops, drift freezes, and the full safety veto fires).
+        """
+        if not veto_boxes:
+            return [], []
+
+        now_ts = time.monotonic() if mono_now is None else float(mono_now)
+        with self._lock:
+            if self._walk_active or self._bal_active or self._trunk_scan_active:
+                return list(veto_boxes), []
+            snapshot = [
+                (
+                    idx,
+                    dict(m),
+                    self._trunk_working_patches.get(idx).copy() if idx in self._trunk_working_patches else None,
+                )
+                for idx, m in enumerate(self.data.static_trunk_masks)
+            ]
+
+        if not snapshot or is_monochrome or frame_lores is None:
+            return list(veto_boxes), []
+
+        active_vetoes: List[dict] = []
+        suppressed: List[dict] = []
+        drift_updates: List[Tuple[int, np.ndarray]] = []
+
+        for v in veto_boxes:
+            v_cls = str(v.get("class", "")).upper()
+            v_score = float(v.get("score", 0.0))
+            box = v.get("box")
+            if v_cls != "PERSON" or v_score >= self.TRUNK_MAX_SUPPRESS_SCORE or not box or len(box) != 4:
+                active_vetoes.append(v)
+                continue
+
+            w_pan, w_tilt, w_mrad, h_mrad = self._box_to_world_angles(box, pan_at_cap, tilt_at_cap)
+            best_corr = -1.0
+            best_idx = -1
+            best_aligned: Optional[np.ndarray] = None
+
+            for idx, m, work_p in snapshot:
+                tol_pan = max(self.TRUNK_MATCH_TOL_MRAD, 0.75 * float(m.get("w_mrad", 20.0)))
+                tol_tilt = max(self.TRUNK_MATCH_TOL_MRAD, 0.75 * float(m.get("h_mrad", 40.0)))
+                if abs(float(m["pan_mrad"]) - w_pan) > tol_pan or abs(float(m["tilt_mrad"]) - w_tilt) > tol_tilt:
+                    continue
+                # Size guard: never suppress a much larger/closer real person in front of a tiny distant trunk
+                max_h_mrad = max(95.0, float(m.get("h_mrad", 40.0)) * 1.8)
+                if h_mrad > max_h_mrad:
+                    continue
+                pw = int(m.get("patch_w", 16))
+                ph = int(m.get("patch_h", 32))
+                live_patch = extract_trunk_patch(frame_lores, box, patch_w=pw, patch_h=ph, pad_px=2)
+                corr, aligned = self._match_mask_against_live(m, live_patch, working_patch=work_p)
+                if corr > best_corr:
+                    best_corr = corr
+                    best_idx = idx
+                    best_aligned = aligned
+
+            if best_idx >= 0 and best_corr >= self.TRUNK_MIN_PATCH_CORR:
+                suppressed.append({
+                    "class": v_cls,
+                    "score": v_score,
+                    "box": list(box),
+                    "reason": f"STATIC_TRUNK(corr={best_corr:.2f})",
+                })
+                if best_aligned is not None:
+                    drift_updates.append((best_idx, best_aligned))
+            else:
+                active_vetoes.append(v)
+
+        if drift_updates:
+            with self._lock:
+                n_masks = len(self.data.static_trunk_masks)
+                for idx, aligned in drift_updates:
+                    if idx < n_masks:
+                        self._blend_working_patch_unlocked(idx, aligned, now_ts)
+
+        return active_vetoes, suppressed
+
     def cancel_calibration(self, state=None):
         with self._lock:
             self._walk_active = False
             self._bal_active = False
             self._bal_state = "IDLE"
             self._bal_impact_window.clear()
+            self._trunk_scan_active = False
             if self._sweep_state == "SWEEPING":
                 self._sweep_state = self._idle_sweep_state()
                 self._sweep_returning_home = False
@@ -1830,6 +2399,11 @@ class SiteCalibrationManager:
             self._walk_active = False
             self._bal_active = False
             self._bal_state = "IDLE"
+            self._trunk_scan_active = False
+            self._trunk_scan_added = 0
+            self._trunk_working_patches.clear()
+            self._trunk_last_refresh_mono.clear()
+            self._trunk_passive_check_mono = 0.0
             self._bal_shots.clear()
             self._bal_walk_inv_z.clear()
             self._bal_walk_tan_dep.clear()

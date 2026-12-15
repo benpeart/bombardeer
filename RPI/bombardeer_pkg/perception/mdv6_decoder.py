@@ -289,7 +289,7 @@ class MDV6Decoder1280:
                 anim_acc["probs"].append((float(p_anim[idx_a]), float(p_pers[idx_a]), float(p_veh[idx_a])))
 
     def finalize_sweep(self, veto_acc: dict, anim_acc: dict) -> Tuple[List[dict], dict]:
-        debug_info = {"veto_boxes": [], "rejected_animals": []}
+        debug_info = {"veto_boxes": [], "rejected_animals": [], "suppressed_trunks": []}
 
         # Filter out fixed upper-right barrel false detections BEFORE NMS so a barrel
         # artifact never triggers a scene-wide veto or suppresses a real nearby person.
@@ -341,21 +341,6 @@ class MDV6Decoder1280:
         if len(indices) == 0:
             return [], debug_info
 
-        # Scene-wide safety veto: if ANY non-barrel person or vehicle is detected anywhere
-        # in the frame, reject all animal detections in this sweep.
-        if veto_boxes:
-            top_veto = max(veto_boxes, key=lambda v: float(v.get("score", 0.0)))
-            v_cls = top_veto["class"]
-            v_score = float(top_veto["score"])
-            for idx in indices.flatten():
-                bx, by, bw, bh = kept_a_boxes[idx]
-                debug_info["rejected_animals"].append({
-                    "reason": f"SCENE_VETO:{v_cls}({v_score:.2f})",
-                    "box": [bx, by, bx + bw, by + bh],
-                    "probs": kept_a_probs[idx],
-                })
-            return [], debug_info
-
         detections = []
         frame_area = float(self.cam.frame_width * self.cam.frame_height)
 
@@ -403,4 +388,22 @@ class MDV6Decoder1280:
             })
 
         detections.sort(key=lambda d: (d["score"], d["area"]), reverse=True)
+
+        # Scene-wide safety veto: if ANY non-barrel person or vehicle is detected anywhere
+        # in the frame, reject all animal detections in this sweep. Defer valid candidates
+        # so HailoWildlifeDetector can restore them ONLY if all vetoes are appearance-verified
+        # static tree trunks.
+        if veto_boxes:
+            top_veto = max(veto_boxes, key=lambda v: float(v.get("score", 0.0)))
+            v_cls = top_veto["class"]
+            v_score = float(top_veto["score"])
+            for d in detections:
+                debug_info["rejected_animals"].append({
+                    "reason": f"SCENE_VETO:{v_cls}({v_score:.2f})",
+                    "box": d["box"],
+                    "probs": d["probs"],
+                })
+            debug_info["veto_deferred_animals"] = detections
+            return [], debug_info
+
         return detections, debug_info

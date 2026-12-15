@@ -37,6 +37,7 @@ class HailoWildlifeDetector(BaseTargetDetector):
     """Manages spawned HailoNPUProc, minimal ROI transfer, and bounded restart supervision."""
 
     RESTART_BACKOFF_BASE_SEC = 2.0
+    _lores_ring = None  # Class default so __new__-based test stubs safely resolve None
 
     def __init__(self, cfg: BombardeerConfig, state: SystemState):
         self.cfg = cfg
@@ -67,6 +68,7 @@ class HailoWildlifeDetector(BaseTargetDetector):
         self._shm_sent_mono = 0.0
         self._restart_count = 0
         self._next_restart_mono = 0.0
+        self._lores_ring = None
 
         self.model_path = self._find_model()
         if not HAILO_AVAILABLE or not self.model_path:
@@ -273,6 +275,10 @@ class HailoWildlifeDetector(BaseTargetDetector):
             self._latest_debug_info = {"veto_boxes": [], "rejected_animals": []}
             self._latest_capture_mono = 0.0
 
+    def set_lores_ring(self, lores_ring):
+        """Attaches the unified LoresFrameRing for appearance-verified static trunk filtering."""
+        self._lores_ring = lores_ring
+
     def set_active(self, active: bool):
         self._active = active
         if not active:
@@ -363,7 +369,36 @@ class HailoWildlifeDetector(BaseTargetDetector):
             if (not self._active) or (eff_mono < self._min_valid_capture_mono):
                 continue
 
+            pan_at_cap, tilt_at_cap = self.state.get_turret_pos_at_time(eff_mono)
             veto_boxes = debug_info.get("veto_boxes", [])
+            deferred_animals = debug_info.pop("veto_deferred_animals", [])
+            if veto_boxes:
+                lores_ring = getattr(self, "_lores_ring", None)
+                frame_lores = (
+                    lores_ring.get_closest(eff_mono, max_delta_sec=0.12)
+                    if lores_ring is not None
+                    else None
+                )
+                active_vetoes, suppressed_trunks = self.state.site_calibration.filter_static_trunk_vetoes(
+                    veto_boxes=veto_boxes,
+                    frame_lores=frame_lores,
+                    pan_at_cap=pan_at_cap,
+                    tilt_at_cap=tilt_at_cap,
+                    is_monochrome=job_is_mono,
+                )
+                debug_info["veto_boxes"] = active_vetoes
+                if suppressed_trunks:
+                    debug_info.setdefault("suppressed_trunks", []).extend(suppressed_trunks)
+                if not active_vetoes and suppressed_trunks:
+                    # Every veto box was an appearance-verified static tree trunk -> restore animal candidates
+                    if deferred_animals and not dets:
+                        dets = deferred_animals
+                    debug_info["rejected_animals"] = [
+                        r for r in debug_info.get("rejected_animals", [])
+                        if not str(r.get("reason", "")).startswith("SCENE_VETO:")
+                    ]
+                veto_boxes = active_vetoes
+
             if veto_boxes:
                 if dets:
                     top_veto = max(veto_boxes, key=lambda v: float(v.get("score", 0.0)))
@@ -379,7 +414,6 @@ class HailoWildlifeDetector(BaseTargetDetector):
                         })
                     dets = []
             elif dets:
-                pan_at_cap, tilt_at_cap = self.state.get_turret_pos_at_time(eff_mono)
                 metric_optics, yard_top_mrad, roll_mrad, use_ground_range = (
                     self.state.site_calibration.get_ground_plane_params(self.cfg.optics, pan_at_cap)
                 )

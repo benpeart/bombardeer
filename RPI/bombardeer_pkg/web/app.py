@@ -305,6 +305,28 @@ def create_app(cfg: BombardeerConfig, state: SystemState) -> Flask:
                 ok, msg = False, "Disarm turret (switch to OFF or TRACK) before running Boot Sweep."
             else:
                 ok, msg = cal.start_boot_sweep(force=True)
+        elif action == "trunk_scan_start":
+            if state.get_active_detector_type() != "WILDLIFE":
+                if state.is_hailo_ready():
+                    state.set_active_detector_type("WILDLIFE")
+                    state.clear_primary_target()
+                    state.target_filter.reset()
+                    log.info("[API] Auto-switched detector to WILDLIFE for static trunk scan.")
+                else:
+                    return jsonify({
+                        "status": "error",
+                        "ok": False,
+                        "message": "Hailo-8 WILDLIFE detector is unavailable; cannot run Static Trunk Scan.",
+                    }), 409
+            dur_s = data.get("duration_sec")
+            if dur_s is not None:
+                try:
+                    dur_s = float(dur_s)
+                except (TypeError, ValueError):
+                    return jsonify({"status": "error", "ok": False, "message": "Invalid duration_sec"}), 400
+            ok, msg = cal.start_trunk_scan(state, duration_sec=dur_s)
+        elif action == "trunk_clear":
+            ok, msg = cal.clear_trunk_masks(state=state)
         elif action == "cancel":
             cal.cancel_calibration(state)
             ok, msg = True, "Calibration canceled."

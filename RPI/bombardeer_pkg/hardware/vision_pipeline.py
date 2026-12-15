@@ -45,6 +45,10 @@ from bombardeer_pkg.utils import (
 
 log = logging.getLogger("Bombardeer")
 
+# Mandatory post-veto hold-off after any active PERSON/VEHICLE detection (prevents
+# immediate re-acquisition if a person briefly ducks behind a bush or tree trunk).
+POST_VETO_HOLDOFF_SEC = 3.0
+
 NOIR_TUNING_CANDIDATES = (
     "/usr/share/libcamera/ipa/rpi/pisp/imx708_wide_noir.json",
     "/usr/share/libcamera/ipa/rpi/vc4/imx708_wide_noir.json",
@@ -455,6 +459,7 @@ class VisionRuntime:
         last_processed_capture_mono = 0.0
         min_valid_capture_mono = 0.0
         last_veto_audit_mono = 0.0
+        last_active_veto_mono = -1e9
         last_hud_push_mono = 0.0
         last_watchdog_mono = 0.0
 
@@ -474,6 +479,8 @@ class VisionRuntime:
             height=cam.frame_height,
             width=cam.frame_width,
         )
+        if self.wildlife_detector is not None:
+            self.wildlife_detector.set_lores_ring(lores_ring)
         roi_scratch = None
 
         try:
@@ -596,6 +603,21 @@ class VisionRuntime:
                     tilt_cap=cur_tilt_mrad,
                     hw_moving=cur_hw_moving,
                     state=state,
+                    mono_now=mono_now,
+                )
+                state.site_calibration.step_trunk_scan(
+                    mono_now=mono_now,
+                    state=state,
+                )
+                last_dbg_trunk = active_detector.get_last_debug_info()
+                state.site_calibration.refresh_visible_trunk_patches(
+                    frame_lores=frame_lores,
+                    pan_cap=pan_cap,
+                    tilt_cap=tilt_cap,
+                    hw_moving=cur_hw_moving,
+                    is_monochrome=is_monochrome,
+                    has_target=(state.get_primary_target() is not None or tentative_streak > 0),
+                    has_active_veto=bool(last_dbg_trunk.get("veto_boxes")),
                     mono_now=mono_now,
                 )
                 state.home_rezero.step(
@@ -804,15 +826,26 @@ class VisionRuntime:
                             veto_boxes, tilt_batch, eff_capture_mono, state=state
                         )
                         suppress_tracking = True
+                    elif state.site_calibration.is_trunk_scan_active():
+                        state.site_calibration.ingest_trunk_scan_detections(
+                            veto_boxes, audit_frame, pan_batch, tilt_batch, is_monochrome, mono_now
+                        )
+                        suppress_tracking = True
                     elif state.site_calibration.is_motion_owned():
                         suppress_tracking = True
                     elif veto_boxes:
+                        last_active_veto_mono = mono_now
                         aborted, _ = _apply_scene_wide_veto(state, kf, cur_primary, veto_boxes)
                         if aborted:
                             cur_primary = None
                             if mono_now - last_veto_audit_mono >= st.audit_veto_cooldown_sec:
                                 last_veto_audit_mono = mono_now
                                 save_audit_snapshot(audit_frame, "VETO_ACTIVE", [], debug_info, cfg.debug_snapshot_dir, st.max_debug_snapshots)
+                        suppress_tracking = True
+                    elif (mono_now - last_active_veto_mono) < POST_VETO_HOLDOFF_SEC:
+                        # Post-veto hold-off: keep trigger disarmed and block re-acquisition
+                        # until the yard has been continuously clear of people/vehicles.
+                        state.command_bus.request_trigger(0)
                         suppress_tracking = True
 
                     if rejected and (mono_now - last_veto_audit_mono >= st.audit_veto_cooldown_sec):
