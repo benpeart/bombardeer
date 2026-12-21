@@ -17,6 +17,20 @@ from bombardeer_pkg.utils import set_os_thread_name
 log = logging.getLogger("Bombardeer")
 
 
+def utc_creation_time(start: datetime.datetime) -> str:
+    """MP4 creation_time string (UTC, ISO-8601) for a clip start; naive datetimes are taken as local time."""
+    return start.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stamp_clip_mtime(path: str, start: datetime.datetime):
+    """Sets the file's mtime (and atime) to the clip start so copies sort/display by capture time."""
+    try:
+        t = start.timestamp()
+        os.utime(path, (t, t))
+    except OSError as exc:
+        log.debug(f"[RECORDER] utime failed for {path}: {exc}")
+
+
 class FfmpegH264Writer:
     """cv2.VideoWriter-compatible H.264 writer: pipes raw BGR frames to an ffmpeg libx264 process.
 
@@ -25,17 +39,22 @@ class FfmpegH264Writer:
     thread's core-1 affinity).
     """
 
-    def __init__(self, path: str, fps: float, size: tuple):
+    def __init__(self, path: str, fps: float, size: tuple, start_time: datetime.datetime = None):
         self._proc = None
         self._w, self._h = size
         exe = shutil.which("ffmpeg")
         if not exe:
             return
+        meta = []
+        if start_time is not None:
+            ct = utc_creation_time(start_time)
+            # Format-level (mvhd) and video-stream-level (mdhd) creation_time: phone galleries read these.
+            meta = ["-metadata", f"creation_time={ct}", "-metadata:s:v:0", f"creation_time={ct}"]
         cmd = [
             exe, "-hide_banner", "-loglevel", "error", "-y",
             "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{self._w}x{self._h}", "-r", f"{fps:.3f}", "-i", "-",
             "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", path,
+            *meta, "-movflags", "+faststart", path,
         ]
         try:
             self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -103,6 +122,7 @@ def video_recorder_worker(cfg: BombardeerConfig, state: SystemState, record_queu
     recording_active = False
     current_filepath = None
     frames_written = 0
+    clip_start = None
 
     # Browser-playable H.264 via ffmpeg/libx264 first. OpenCV's own avc1 is omitted: on the Pi 5 it
     # resolves to the nonexistent h264_v4l2m2m hardware encoder. The remaining codecs are last-resort
@@ -116,7 +136,7 @@ def video_recorder_worker(cfg: BombardeerConfig, state: SystemState, record_queu
     set_os_thread_name("VidRecorder", cpu_cores=[1])
 
     def _finalize():
-        nonlocal writer, recording_active, current_filepath, frames_written
+        nonlocal writer, recording_active, current_filepath, frames_written, clip_start
         if not recording_active:
             return
         recording_active = False
@@ -126,6 +146,8 @@ def video_recorder_worker(cfg: BombardeerConfig, state: SystemState, record_queu
                 writer.release()
                 writer = None
                 if current_filepath and os.path.exists(current_filepath):
+                    if clip_start is not None:
+                        stamp_clip_mtime(current_filepath, clip_start)
                     kb = os.path.getsize(current_filepath) / 1024.0
                     log.info(f"[RECORDER] Finalized {current_filepath} ({frames_written} frames, {kb:.1f} KB)")
                     state.set_alert(f"Saved: {os.path.basename(current_filepath)}", duration=3.0)
@@ -141,7 +163,8 @@ def video_recorder_worker(cfg: BombardeerConfig, state: SystemState, record_queu
 
         cmd = item.get("cmd")
         if cmd == "start" and not recording_active:
-            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            clip_start = datetime.datetime.now().astimezone()
+            ts = clip_start.strftime("%Y%m%d_%H%M%S")
             writer = None
             frames_written = 0
             current_filepath = None
@@ -152,7 +175,7 @@ def video_recorder_worker(cfg: BombardeerConfig, state: SystemState, record_queu
                 try:
                     size = (cfg.camera.frame_width, cfg.camera.frame_height)
                     if fourcc is None:
-                        cand = FfmpegH264Writer(cand_path, clip_fps, size)
+                        cand = FfmpegH264Writer(cand_path, clip_fps, size, clip_start)
                     else:
                         cand = cv2.VideoWriter(cand_path, fourcc, clip_fps, size)
                     if cand is not None and cand.isOpened():
@@ -160,7 +183,8 @@ def video_recorder_worker(cfg: BombardeerConfig, state: SystemState, record_queu
                         current_filepath = cand_path
                         log.info(f"[RECORDER] Opened ({clip_fps:.1f} FPS, '{tag}') -> {current_filepath}")
                         if tag != "h264-ffmpeg":
-                            log.warning(f"[RECORDER] H.264 unavailable (is ffmpeg installed?); using '{tag}', which browsers may not play")
+                            log.error(f"[RECORDER] H.264 unavailable (is ffmpeg installed?); using '{tag}', which phones/browsers may not play")
+                            state.set_alert(f"RECORDER FALLBACK: {tag} (not phone-playable)", duration=5.0)
                         break
                     if cand is not None:
                         cand.release()
